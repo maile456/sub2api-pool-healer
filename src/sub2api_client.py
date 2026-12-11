@@ -282,17 +282,7 @@ class Sub2ApiClient:
             raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
         return self._request_json("POST", f"/api/v1/admin/accounts/{aid}/clear-error", {})
 
-    def test_account(self, sub2_account_id: str | int) -> dict[str, Any]:
-        """Run POST /api/v1/admin/accounts/:id/test and parse its SSE TestEvent stream."""
-        aid = str(sub2_account_id or "").strip()
-        if not aid:
-            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
-        _, raw_text, payload = self._request_raw(
-            "POST",
-            f"/api/v1/admin/accounts/{aid}/test",
-            {},
-            accept="text/event-stream, application/json",
-        )
+    def _parse_test_sse(self, raw_text: str, payload: dict[str, Any]) -> dict[str, Any]:
         if payload and "code" in payload and int(payload.get("code") or 0) == 0:
             return {"ok": True, "message": "Sub2API 连通测试通过"}
 
@@ -324,6 +314,59 @@ class Sub2ApiClient:
         if completed_ok is False:
             return {"ok": False, "error": last_err or "Sub2API Test 验活失败"}
         return {"ok": True, "message": "已提交 Sub2API Test"}
+
+    def _candidate_test_models(self, aid: str) -> list[str]:
+        try:
+            payload = self._request_json("GET", f"/api/v1/admin/accounts/{aid}/models")
+        except Exception:
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), list) else []
+        ids = [
+            str(m.get("id") or "").strip()
+            for m in data
+            if isinstance(m, dict)
+            and str(m.get("id") or "").strip()
+            and "image" not in str(m.get("id") or "").lower()
+            and "auto-review" not in str(m.get("id") or "").lower()
+        ]
+        # Prefer stable chat/sol models first when default test model is unsupported
+        preferred = [m for m in ids if "6.1-sol" in m or "gpt-5" in m]
+        others = [m for m in ids if m not in preferred]
+        return (preferred + others)[:3]
+
+    def test_account(self, sub2_account_id: str | int, *, model_id: str = "") -> dict[str, Any]:
+        """Run POST /api/v1/admin/accounts/:id/test and parse its SSE TestEvent stream."""
+        aid = str(sub2_account_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+
+        body = {"model_id": model_id} if model_id else {}
+        _, raw_text, payload = self._request_raw(
+            "POST",
+            f"/api/v1/admin/accounts/{aid}/test",
+            body,
+            accept="text/event-stream, application/json",
+        )
+        res = self._parse_test_sse(raw_text, payload)
+        if res.get("ok") or model_id:
+            return res
+
+        err_low = str(res.get("error") or "").lower()
+        if any(k in err_low for k in ("model_not_found", "not supported", "unsupported", "overloaded")):
+            for cand in self._candidate_test_models(aid):
+                _, r2, p2 = self._request_raw(
+                    "POST",
+                    f"/api/v1/admin/accounts/{aid}/test",
+                    {"model_id": cand},
+                    accept="text/event-stream, application/json",
+                )
+                res2 = self._parse_test_sse(r2, p2)
+                if res2.get("ok"):
+                    res2["model_id"] = cand
+                    res2["message"] = f"Sub2API Test ({cand}) 验活绿灯通过"
+                    return res2
+                res = res2
+        return res
 
     def generate_auth_url(self) -> dict[str, Any]:
         path = str(self.cfg.auth_url_path or "/api/v1/admin/openai/generate-auth-url").strip()

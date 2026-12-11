@@ -482,6 +482,39 @@ def test_pool_sync_heal_apply_credentials_and_auto_patrol(tmp_path: Path):
     assert test_res["ok"] is True
 
 
+def test_sub2_test_account_model_fallback():
+    calls: list[tuple[str, str, dict | None]] = []
+
+    class _Resp:
+        def __init__(self, payload=None, text: str = ""):
+            self.status_code = 200
+            self._payload = payload
+            self.text = text or (json.dumps(payload) if payload is not None else "")
+
+        def json(self):
+            return self._payload
+
+    class _Http:
+        def request(self, method, url, headers=None, data=None, timeout=20, **kwargs):
+            body = json.loads(data) if data else None
+            calls.append((method, url, body))
+            if method == "GET" and url.endswith("/models"):
+                return _Resp({"code": 0, "data": [{"id": "gpt-image-1"}, {"id": "gpt-6.1-sol"}]})
+            if body == {}:
+                return _Resp(None, text='data: {"type":"error","error":"model_not_found: gpt-5.4"}\n\n')
+            if body == {"model_id": "gpt-6.1-sol"}:
+                return _Resp(None, text='data: {"type":"test_complete","success":true}\n\n')
+            return _Resp(None, text='data: {"type":"error","error":"unexpected"}\n\n')
+
+        def close(self):
+            pass
+
+    c = Sub2ApiClient(Sub2ApiConfig(api_base="https://sub2.test", api_key="k"), http_client=_Http())
+    res = c.test_account("110")
+    assert res["ok"] is True
+    assert res["model_id"] == "gpt-6.1-sol"
+
+
 def test_legacy_sqlite_schema_migration(tmp_path: Path):
     import sqlite3
 
