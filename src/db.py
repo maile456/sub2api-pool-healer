@@ -929,7 +929,11 @@ class AccountDB:
         conn = self._connect()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            health = "healthy" if verified_ok is not False else "error"
+            low_msg = str(message or "").lower()
+            is_rate_limit = verified_ok is False and any(
+                k in low_msg for k in ("429", "usage_limit", "rate_limit", "rate limit", "too many requests")
+            )
+            health = "rate_limited" if is_rate_limit else ("healthy" if verified_ok is not False else "error")
             sub2_err = "" if verified_ok is not False else message[:480]
             conn.execute(
                 """

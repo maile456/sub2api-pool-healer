@@ -374,6 +374,7 @@ class OAuthBatchScheduler:
             pool = self.settings.proxy_pool()
             used_proxies: set[str] = set()
             max_attempts = 1 + max(0, int(retry_limit))
+            max_cf_attempts = max(max_attempts, min(len(pool), 8)) if (retry_limit > 0 and len(pool) > 1) else max_attempts
             last_error = ""
             last_code = ""
             needs_sub2 = mode in {"sub2", "heal_sub2"}
@@ -381,7 +382,9 @@ class OAuthBatchScheduler:
             pk_args = self._protocol_kwargs()
             verify_after_heal = self.settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True)
 
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            while attempt < max_attempts:
+                attempt += 1
                 if cancel_event is not None and cancel_event.is_set():
                     self.db.update_status(account_id, status="pending", stage="已取消", message="任务已手动停止")
                     return False
@@ -538,10 +541,12 @@ class OAuthBatchScheduler:
                         return False
                     if proxy and exc.code in {"challenge_blocked", "proxy_error", "http_403", "http_429", "invalid_state"}:
                         self.proxy_router.record_failure(proxy, reason=last_error)
+                    if exc.code in {"challenge_blocked", "proxy_error"} and max_attempts < max_cf_attempts:
+                        max_attempts += 1
                     self.db.append_log(account_id, f"失败 [{last_code}]: {last_error}", level="WARNING" if exc.retryable else "ERROR")
                     if not exc.retryable or attempt >= max_attempts:
                         break
-                    backoff = min(3.0, 0.8 * attempt)
+                    backoff = 0.5 if exc.code in {"challenge_blocked", "proxy_error"} else min(3.0, 0.8 * attempt)
                     self.db.update_status(account_id, status="retry_wait", stage="重试等待", message=f"换出口重试中: {last_error[:120]}", error_code=last_code)
                     if cancel_event is not None:
                         cancel_event.wait(backoff)

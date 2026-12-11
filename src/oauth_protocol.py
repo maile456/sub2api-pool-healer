@@ -681,7 +681,7 @@ def _follow_authorize(
     authorize_url: str,
     emit: Callable[[str], None],
     *,
-    attempts: int = 3,
+    attempts: int = 2,
 ) -> tuple[str, Any]:
     resp = None
     for attempt in range(1, attempts + 1):

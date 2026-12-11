@@ -628,6 +628,77 @@ def test_pick_workspace_from_json_auth_session_with_target():
         ps.close()
 
 
+def test_challenge_blocked_rotates_extra_proxies_and_429_test_marks_rate_limited(tmp_path: Path):
+    seen_proxies: list[str] = []
+
+    def fake_fetch(*, email, password, totp_secret, proxy="", **kwargs):
+        seen_proxies.append(proxy)
+        if len(seen_proxies) < 4:
+            raise ProtocolError("CF 403", code="challenge_blocked", retryable=True)
+        return CodexOAuthResult(
+            email=email,
+            access_token="at_ok",
+            refresh_token="rt_ok",
+            id_token=_make_fake_jwt({"email": email, "https://api.openai.com/auth": {"chatgpt_account_id": "ws_1", "chatgpt_plan_type": "plus"}}),
+            account_id="ws_1",
+            plan_type="plus",
+            expires_at="2099-01-01T00:00:00Z",
+            last_refresh="2026-12-11T00:00:00Z",
+        )
+
+    class _Resp:
+        def __init__(self, status_code: int, payload=None, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text or (json.dumps(payload) if payload is not None else "")
+
+        def json(self):
+            return self._payload
+
+    class _Http:
+        def request(self, method, url, **kwargs):
+            if method == "GET" and "/api/v1/admin/accounts" in url:
+                return _Resp(200, {"code": 0, "data": {"items": [{"id": 301, "name": "cf@example.com", "platform": "openai", "type": "oauth", "status": "error", "schedulable": True, "error_message": "401 expired", "credentials": {"email": "cf@example.com"}}], "total": 1, "page": 1, "pages": 1}})
+            if "apply-oauth-credentials" in url:
+                return _Resp(200, {"code": 0, "data": {"id": 301}})
+            if "/test" in url:
+                return _Resp(200, None, text='data: {"type":"error","error":"API returned 429: usage_limit_reached"}\n\n')
+            return _Resp(404, {})
+
+        def close(self):
+            pass
+
+    app, _s, db = _make_app(
+        tmp_path,
+        env_text=(
+            "SUB2API_API_BASE=https://sub2.test\n"
+            "SUB2API_API_KEY=k\n"
+            'PROXY_POOL=["http://p1:1","http://p2:2","http://p3:3","http://p4:4","http://p5:5"]\n'
+        ),
+        oauth_fetcher=fake_fetch,
+        sub2_client_factory=lambda cfg: Sub2ApiClient(cfg, http_client=_Http()),
+    )
+    client = app.test_client()
+    client.post("/api/accounts/import", json={"text": "cf@example.com----pw----JBSWY3DPEHPK3PXP\n"})
+    client.post("/api/sub2api/sync", json={"create_missing_shells": True})
+    acc = db.get_by_email("cf@example.com")
+    assert acc is not None
+
+    # retry_limit=1 normally gives 2 attempts, but challenge_blocked auto-extends across pool
+    client.post("/api/batch/start", json={"account_ids": [acc["id"]], "mode": "heal_sub2", "retry_limit": 1, "concurrency": 1})
+    for _ in range(100):
+        ov = client.get("/api/overview").get_json()
+        if not ov["batch"]["active"]:
+            break
+        time.sleep(0.05)
+
+    assert len(seen_proxies) == 4
+    updated = db.get_account(acc["id"])
+    assert updated is not None
+    assert updated["status"] == "success"
+    assert updated["sub2_health"] == "rate_limited"
+
+
 def test_legacy_sqlite_schema_migration(tmp_path: Path):
     import sqlite3
 
