@@ -23,6 +23,7 @@ from .sentinel import (
     FLOW_PASSWORD_VERIFY,
     SENTINEL_REQ_URL,
     build_requirements_body,
+    build_sentinel_headers,
     challenge_requirements,
     digest,
     requirements_token,

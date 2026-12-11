@@ -74,6 +74,26 @@ def test_pkce_callback_and_id_token_parsing():
     assert parse_account_line("alice@example.com----pw1----JBSWY3DPEHPK3PXP----https://mail.test/c")[0] == "alice@example.com"
 
 
+def test_oauth_protocol_sentinel_header_smoke(monkeypatch):
+    from src.oauth_protocol import ProtocolSession
+
+    sess = ProtocolSession()
+    monkeypatch.setattr(
+        sess,
+        "sentinel_challenge",
+        lambda flow: {
+            "persona": "chatgpt-noauth",
+            "token": "tok_test_123",
+            "proofofwork": {"required": False},
+        },
+    )
+    h, so = sess.sentinel_header("authorize_continue")
+    parsed = json.loads(h)
+    assert parsed["c"] == "tok_test_123"
+    assert parsed["flow"] == "authorize_continue"
+    assert so == ""
+
+
 def test_local_oauth_refresh_phone_required_and_exports(tmp_path: Path):
     calls: list[dict] = []
 
