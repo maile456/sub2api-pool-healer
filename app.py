@@ -1,4 +1,4 @@
-"""Entrypoint for Codex OAuth Porter (WebUI + REST API)."""
+"""Entrypoint for Sub2API Pool Healer (WebUI + REST API)."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     parser = argparse.ArgumentParser(
-        description="Codex OAuth Porter — Pure-Protocol Codex OAuth Relogin & Sub2API Pusher"
+        description="Sub2API Pool Healer — Pure-Protocol Sub2API Pool Sync & 2FA OAuth Self-Healing Workbench"
     )
     parser.add_argument("--host", default=None, help="Bind host (default from .env or 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default from .env or 5030)")
@@ -25,7 +25,7 @@ def main() -> None:
 
     settings = load_settings(host=args.host, port=args.port)
     app = create_app(settings)
-    print(f"Codex OAuth Porter running at http://{settings.host}:{settings.port}", flush=True)
+    print(f"Sub2API Pool Healer running at http://{settings.host}:{settings.port}", flush=True)
 
     if args.debug:
         app.run(host=settings.host, port=settings.port, debug=True, threaded=True)

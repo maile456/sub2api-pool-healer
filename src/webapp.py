@@ -1,4 +1,4 @@
-"""Flask WebUI + REST API + SSE application for Codex OAuth Porter (Sub2API Pool Edition)."""
+"""Flask WebUI + REST API + SSE application for Sub2API Pool Healer."""
 from __future__ import annotations
 
 import csv
@@ -133,7 +133,7 @@ def create_app(
         return jsonify(
             {
                 "ok": True,
-                "service": "codex-oauth-porter",
+                "service": "sub2api-pool-healer",
                 "engine": "protocol" if ok else "",
                 "engine_reason": reason,
             }

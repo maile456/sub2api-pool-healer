@@ -1,6 +1,6 @@
-# Codex OAuth Porter
+# Sub2API Pool Healer
 
-> 纯协议并发版 **Sub2API 号池管理 & OpenAI Codex 2FA 自动重登自愈工作台**：聚焦 **号池同步诊断 → 401/异常 2FA 重登并原地覆写 Sub2API 凭证（`apply-oauth-credentials`）→ 后台自动巡检 → 本地 OAuth 获取 & 导出**，零浏览器依赖。
+> 纯协议并发版 **Sub2API 号池自愈 & OpenAI Codex 2FA 自动重登工作台**：聚焦 **号池同步诊断 → 401/异常 2FA 重登并原地覆写 Sub2API 凭证（`apply-oauth-credentials`）→ 后台自动巡检 → 本地 OAuth 获取 & 导出**，零浏览器依赖。
 
 ## 核心特性
 

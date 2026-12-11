@@ -1,4 +1,4 @@
-/* Codex OAuth Porter Frontend */
+/* Sub2API Pool Healer Frontend */
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
@@ -289,19 +289,19 @@ function renderOverview(ov) {
     pWrap.hidden = false;
     $('#runnerProgressBar').style.width = `${pct}%`;
     $('#runnerProgressText').innerHTML = `<span>[${esc(modeLabel)}] 进度 ${b.completed} / ${b.total} (${pct}%)</span><span>成功 ${b.succeeded ?? 0} · 失败 ${b.failed ?? 0}</span>`;
-    document.title = `[${b.completed}/${b.total}] Codex OAuth Porter`;
+    document.title = `[${b.completed}/${b.total}] Sub2API Pool Healer`;
   } else if (b.total > 0 && b.status !== 'idle') {
     badge.innerHTML = `<span class="dot"></span>上次${esc(modeLabel)} ${b.succeeded}/${b.total}`;
     badge.className = `pill ${b.succeeded ? 'good' : ''}`;
     pWrap.hidden = false;
     $('#runnerProgressBar').style.width = `${pct}%`;
     $('#runnerProgressText').innerHTML = `<span>[上次${esc(modeLabel)}] 进度 ${b.completed} / ${b.total} (${pct}%)</span><span>成功 ${b.succeeded ?? 0} · 失败 ${b.failed ?? 0}</span>`;
-    document.title = 'Codex OAuth Porter · Sub2API 号池自愈 · 纯协议 OAuth';
+    document.title = 'Sub2API Pool Healer · 号池同步 · 2FA 自动重登自愈';
   } else {
     badge.innerHTML = '<span class="dot"></span>空闲';
     badge.className = 'pill';
     pWrap.hidden = true;
-    document.title = 'Codex OAuth Porter · Sub2API 号池自愈 · 纯协议 OAuth';
+    document.title = 'Sub2API Pool Healer · 号池同步 · 2FA 自动重登自愈';
   }
 
   const proxies = Array.isArray(ov.proxies) ? ov.proxies : [];

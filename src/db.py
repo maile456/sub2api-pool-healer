@@ -70,7 +70,7 @@ def parse_account_line(raw: str) -> tuple[str, str, str] | None:
 
 
 class AccountDB:
-    """Thread-safe WAL-mode SQLite store for Sub2API Pool & Codex OAuth Porter."""
+    """Thread-safe WAL-mode SQLite store for Sub2API Pool Healer."""
 
     _SQL_HAS_MATERIAL = "(password != '' AND totp_secret != '')"
     _SQL_HAS_OAUTH = "(access_token != '' OR refresh_token != '')"

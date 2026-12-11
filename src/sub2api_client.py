@@ -185,7 +185,7 @@ class Sub2ApiClient:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "codex-oauth-porter/1.0",
+            "User-Agent": "sub2api-pool-healer/1.0",
         }
         key = str(self.cfg.api_key or "").strip()
         auth_header = str(self.cfg.auth_header or "x-api-key").strip() or "x-api-key"
