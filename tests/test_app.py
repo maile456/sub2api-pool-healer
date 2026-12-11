@@ -609,6 +609,25 @@ def test_sub2_pool_only_and_multi_workspace_same_email(tmp_path: Path):
     assert db.counts()["with_material"] == 3
 
 
+def test_pick_workspace_from_json_auth_session_with_target():
+    from src.oauth_protocol import ProtocolSession, _pick_workspace_id
+
+    ps = ProtocolSession()
+    try:
+        ps._last_auth_session = {
+            "workspaces": [
+                {"id": "8259e8f2-e109-41f9-b798-73925898b825", "kind": "personal"},
+                {"id": "1d66bd74-cd0d-4b0a-881b-a9f5182c4427", "kind": "organization", "name": "maile123的4号工作空间"},
+            ]
+        }
+        # Without target prefers personal
+        assert _pick_workspace_id(ps) == "8259e8f2-e109-41f9-b798-73925898b825"
+        # With target selects exact organization workspace matching Sub2 account
+        assert _pick_workspace_id(ps, target_workspace_id="1d66bd74-cd0d-4b0a-881b-a9f5182c4427") == "1d66bd74-cd0d-4b0a-881b-a9f5182c4427"
+    finally:
+        ps.close()
+
+
 def test_legacy_sqlite_schema_migration(tmp_path: Path):
     import sqlite3
 

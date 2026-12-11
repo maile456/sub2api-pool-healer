@@ -402,6 +402,7 @@ class ProtocolSession:
 
         self.profile = build_profile(locale=locale, user_agent=user_agent, build_version=self.sentinel_sv)
         self.profile_issues = validate_profile(self.profile)
+        self._last_auth_session: dict[str, Any] = {}
 
         if http_session is not None:
             self.session = http_session
@@ -619,9 +620,16 @@ class ProtocolSession:
         body = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
         resp = self.post(url, headers=headers, data=body, allow_redirects=False)
         self._raise_for_status(resp, step=step or url)
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict) and isinstance(parsed.get("oai-client-auth-session"), dict):
+                self._last_auth_session.update(parsed["oai-client-auth-session"])
+        except Exception:
+            pass
         return resp
 
     def auth_session_cookie_payload(self) -> dict[str, Any]:
+        merged: dict[str, Any] = dict(self._last_auth_session)
         raw = ""
         try:
             for cookie in self.session.cookies.jar:
@@ -635,9 +643,12 @@ class ProtocolSession:
                 raw = str(self.session.cookies.get(AUTH_SESSION_COOKIE_NAME) or "")
             except Exception:
                 raw = ""
-        if not raw:
-            return {}
-        return decode_jwt_segment(raw.split(".")[0])
+        if raw:
+            for part in raw.split(".")[:2]:
+                seg = decode_jwt_segment(part)
+                if seg:
+                    merged.update(seg)
+        return merged
 
 
 def _with_authorize_context(authorize_url: str, *, device_id: str, logging_id: str, email: str) -> str:
@@ -696,31 +707,48 @@ def _follow_authorize(
     return authorize_url, resp
 
 
-def _pick_workspace_id(ps: ProtocolSession, *, target_workspace_id: str = "") -> str:
+def _pick_workspace_id(ps: ProtocolSession, *, target_workspace_id: str = "", html_text: str = "") -> str:
     cookie_payload = ps.auth_session_cookie_payload()
     workspaces = cookie_payload.get("workspaces") if isinstance(cookie_payload, dict) else None
-    if not isinstance(workspaces, list) or not workspaces:
-        return ""
     want = str(target_workspace_id or "").strip().lower()
-    if want:
-        matched = next(
-            (w for w in workspaces if isinstance(w, dict) and str(w.get("id") or "").strip().lower() == want),
+    if isinstance(workspaces, list) and workspaces:
+        if want:
+            matched = next(
+                (w for w in workspaces if isinstance(w, dict) and str(w.get("id") or "").strip().lower() == want),
+                None,
+            )
+            if matched:
+                return str(matched.get("id") or "")
+        active = [
+            w
+            for w in workspaces
+            if isinstance(w, dict) and w.get("id") and not w.get("is_deactivated") and not w.get("disabled")
+        ]
+        pool_ws = active or [w for w in workspaces if isinstance(w, dict) and w.get("id")]
+        personal = next(
+            (w for w in pool_ws if str(w.get("structure") or w.get("kind") or "").lower() == "personal"),
             None,
         )
-        if matched:
-            return str(matched.get("id") or "")
-    active = [
-        w
-        for w in workspaces
-        if isinstance(w, dict) and w.get("id") and not w.get("is_deactivated") and not w.get("disabled")
-    ]
-    pool_ws = active or [w for w in workspaces if isinstance(w, dict) and w.get("id")]
-    personal = next(
-        (w for w in pool_ws if str(w.get("structure") or w.get("kind") or "").lower() == "personal"),
-        None,
-    )
-    picked = personal or (pool_ws[0] if pool_ws else None)
-    return str(picked.get("id") or "") if picked else ""
+        picked = personal or (pool_ws[0] if pool_ws else None)
+        if picked:
+            return str(picked.get("id") or "")
+
+    direct_wid = str((cookie_payload or {}).get("workspace_id") or "").strip()
+    if direct_wid:
+        return direct_wid
+    if html_text:
+        import re as _re
+
+        clean = html_text.replace('\\"', '"')
+        for pat in (
+            r'"workspaces"\s*:\s*\[.*?"id"\s*:\s*"([0-9a-fA-F-]{36})"',
+            r'"workspace_id"\s*:\s*"([0-9a-fA-F-]{36})"',
+            r'"workspaceId"\s*:\s*"([0-9a-fA-F-]{36})"',
+        ):
+            m = _re.search(pat, clean, flags=_re.DOTALL | _re.IGNORECASE)
+            if m:
+                return str(m.group(1) or "").strip()
+    return want
 
 
 def _workspace_select(
@@ -728,8 +756,9 @@ def _workspace_select(
     emit: Callable[[str], None],
     *,
     target_workspace_id: str = "",
+    html_text: str = "",
 ) -> tuple[str, dict[str, Any]]:
-    wid = _pick_workspace_id(ps, target_workspace_id=target_workspace_id)
+    wid = _pick_workspace_id(ps, target_workspace_id=target_workspace_id, html_text=html_text)
     if not wid:
         raise ProtocolError("需要选择 workspace，但 oai-client-auth-session 缺少 workspace id", code="workspace_missing")
     emit(f"选择 workspace={wid[:8]}…")
@@ -775,9 +804,14 @@ def _follow_until_codex_callback(
             continue
         if status in (200, 201, 204):
             path_low = urlparse(current).path.lower()
-            if not used_ws_fallback and ("consent" in path_low or "workspace" in path_low) and _pick_workspace_id(ps, target_workspace_id=target_workspace_id):
+            html_body = str(getattr(resp, "text", "") or "")
+            if (
+                not used_ws_fallback
+                and ("consent" in path_low or "workspace" in path_low)
+                and _pick_workspace_id(ps, target_workspace_id=target_workspace_id, html_text=html_body)
+            ):
                 used_ws_fallback = True
-                nxt, _ = _workspace_select(ps, emit, target_workspace_id=target_workspace_id)
+                nxt, _ = _workspace_select(ps, emit, target_workspace_id=target_workspace_id, html_text=html_body)
                 if nxt:
                     if is_codex_redirect_uri(nxt, expected_redirect_uri=expected_redirect_uri):
                         return nxt
@@ -951,7 +985,13 @@ def obtain_codex_callback(
         emit("直接命中 OAuth callback")
         return hop, ps
 
-    if post_mfa_page == "workspace_select" or "workspace/select" in hop or not hop:
+    needs_ws = (
+        post_mfa_page in {"workspace_select", "sign_in_with_chatgpt_codex_consent", "codex_consent", "consent"}
+        or "workspace/select" in hop
+        or "codex/consent" in hop
+        or not hop
+    )
+    if needs_ws and (_pick_workspace_id(ps, target_workspace_id=target_workspace_id) or post_mfa_page == "workspace_select" or not hop):
         nxt, _ = _workspace_select(ps, emit, target_workspace_id=target_workspace_id)
         if nxt:
             hop = nxt
