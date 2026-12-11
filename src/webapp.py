@@ -246,7 +246,8 @@ def create_app(
         text = str(data.get("text") or "")
         if not text.strip():
             return jsonify({"ok": False, "error": "请粘贴至少一行账号（email----password----2fa）"}), 400
-        result = store.import_text(text)
+        pool_only = bool(data["pool_only"]) if "pool_only" in data else settings.get_bool("SUB2_POOL_ONLY", False)
+        result = store.import_text(text, pool_only=pool_only)
         return jsonify({"ok": True, **result, "counts": store.counts()})
 
     @app.delete("/api/accounts/<account_id>")
@@ -570,6 +571,7 @@ def create_app(
                     "sub2_priority": sub2.priority,
                     "sub2_proxy_key": sub2.proxy_key,
                     "sub2_verify_after_heal": settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True),
+                    "sub2_pool_only": settings.get_bool("SUB2_POOL_ONLY", False),
                     "sub2_auto_patrol": patrol["enabled"],
                     "sub2_patrol_interval": patrol["interval_seconds"],
                     "browser_locale": settings.get("BROWSER_LOCALE", ""),
@@ -609,6 +611,11 @@ def create_app(
             updates["SUB2_PRIORITY"] = str(max(0, min(1000, int(data.get("sub2_priority", 50) or 0))))
         if "sub2_verify_after_heal" in data:
             updates["SUB2_VERIFY_AFTER_HEAL"] = "true" if data.get("sub2_verify_after_heal") else "false"
+        if "sub2_pool_only" in data:
+            pool_only = bool(data.get("sub2_pool_only"))
+            updates["SUB2_POOL_ONLY"] = "true" if pool_only else "false"
+            if pool_only:
+                store.prune_non_sub2_accounts()
         if "sub2_auto_patrol" in data or "sub2_patrol_interval" in data:
             runner.configure_patrol(
                 enabled=bool(data["sub2_auto_patrol"]) if "sub2_auto_patrol" in data else None,

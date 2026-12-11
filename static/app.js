@@ -432,6 +432,7 @@ async function loadAccounts() {
             <span class="email-link" data-logs="${esc(acc.id)}" title="${esc(acc.email)}（点击查看日志）">${esc(acc.email)}</span>
             <button class="btn ghost xs" style="flex-shrink:0" data-copy-email="${esc(acc.email)}" title="复制邮箱">复制</button>
           </div>
+          ${acc.sub2_name && acc.sub2_name.toLowerCase() !== acc.email.toLowerCase() ? `<div class="sub-msg" style="color:#a5b4fc;margin-top:2px" title="Sub2 工作空间 / 名称">🏷️ ${esc(acc.sub2_name)}</div>` : ''}
           <div class="badge-strip">
             ${hasMat ? '<span class="mini-badge" style="background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.32)">已配2FA</span>' : '<span class="mini-badge" style="background:rgba(245,158,11,.16);color:#fcd34d;border-color:rgba(245,158,11,.36)">缺2FA底料</span>'}
             ${sub2HealthBadge(acc)}
@@ -495,7 +496,7 @@ async function doImport(autoRun) {
   updateImportCounter();
   if ($('#importModal')?.open) $('#importModal').close();
 
-  if (autoRun && res.parsed > 0) {
+  if (autoRun && res.parsed > 0 && (res.imported_ids || []).length > 0) {
     const conc = Number($('#barConc')?.value) || 3;
     const retry = Number($('#barRetry')?.value ?? 2);
     const r = await api('/api/batch/start', {
@@ -503,6 +504,8 @@ async function doImport(autoRun) {
       body: JSON.stringify({ account_ids: res.imported_ids || [], mode, concurrency: conc, retry_limit: retry, append: true }),
     });
     toastQueued(r, `已导入 ${res.parsed} 个账号，开始执行 (${mode})`);
+  } else if (res.cached_only > 0) {
+    toast(`已匹配号池 ${res.updated} 个；其余 ${res.cached_only} 条 2FA 已入匹配库（仅显示中转站号池）`, 3600);
   } else {
     toast(`已导入 ${res.parsed} 个账号（新增 ${res.inserted} · 更新 ${res.updated}）`);
   }
@@ -1122,6 +1125,7 @@ async function loadSettings() {
   $('#cfgSub2Priority').value = settings.sub2_priority ?? 50;
   $('#cfgSub2ProxyKey').value = settings.sub2_proxy_key || '';
   if ($('#cfgVerifyAfterHeal')) $('#cfgVerifyAfterHeal').checked = settings.sub2_verify_after_heal !== false;
+  if ($('#cfgSub2PoolOnly')) $('#cfgSub2PoolOnly').checked = Boolean(settings.sub2_pool_only);
   if ($('#cfgAutoPatrol')) $('#cfgAutoPatrol').checked = Boolean(settings.sub2_auto_patrol);
   if ($('#cfgPatrolInterval')) $('#cfgPatrolInterval').value = settings.sub2_patrol_interval || 300;
 
@@ -1162,6 +1166,7 @@ async function saveAllSettings() {
     sub2_priority: Number($('#cfgSub2Priority').value ?? 50),
     sub2_proxy_key: $('#cfgSub2ProxyKey').value.trim(),
     sub2_verify_after_heal: Boolean($('#cfgVerifyAfterHeal')?.checked ?? true),
+    sub2_pool_only: Boolean($('#cfgSub2PoolOnly')?.checked ?? false),
     sub2_auto_patrol: Boolean($('#cfgAutoPatrol')?.checked ?? false),
     sub2_patrol_interval: Number($('#cfgPatrolInterval')?.value) || 300,
     browser_locale: $('#cfgLocale').value,

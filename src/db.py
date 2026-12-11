@@ -22,6 +22,10 @@ def account_id_for_email(email: str) -> str:
     return hashlib.sha256(email.strip().casefold().encode("utf-8")).hexdigest()[:24]
 
 
+def account_id_for_sub2(sub2_id: str) -> str:
+    return hashlib.sha256(f"sub2:{str(sub2_id).strip()}".encode("utf-8")).hexdigest()[:24]
+
+
 def _is_ignorable_import_line(line: str) -> bool:
     s = line.strip()
     if not s or s.startswith("#"):
@@ -179,7 +183,7 @@ class AccountDB:
             """
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL,
                 password TEXT NOT NULL DEFAULT '',
                 totp_secret TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -196,6 +200,7 @@ class AccountDB:
                 chatgpt_account_id TEXT NOT NULL DEFAULT '',
                 sub2_pushed_at TEXT NOT NULL DEFAULT '',
                 sub2_account_id TEXT NOT NULL DEFAULT '',
+                sub2_name TEXT NOT NULL DEFAULT '',
                 sub2_message TEXT NOT NULL DEFAULT '',
                 sub2_status TEXT NOT NULL DEFAULT '',
                 sub2_health TEXT NOT NULL DEFAULT '',
@@ -211,8 +216,15 @@ class AccountDB:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
-            CREATE INDEX IF NOT EXISTS idx_accounts_updated ON accounts(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS account_materials (
+                email TEXT PRIMARY KEY,
+                password TEXT NOT NULL DEFAULT '',
+                totp_secret TEXT NOT NULL DEFAULT '',
+                raw_material TEXT NOT NULL DEFAULT '',
+                extra_url TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS account_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,6 +241,7 @@ class AccountDB:
             for r in conn.execute("PRAGMA table_info(accounts)").fetchall()
         }
         migrations = {
+            "sub2_name": "TEXT NOT NULL DEFAULT ''",
             "sub2_status": "TEXT NOT NULL DEFAULT ''",
             "sub2_health": "TEXT NOT NULL DEFAULT ''",
             "sub2_schedulable": "INTEGER NOT NULL DEFAULT 1",
@@ -239,10 +252,81 @@ class AccountDB:
         for col, ddl in migrations.items():
             if col not in existing_cols:
                 conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} {ddl}")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_sub2_health ON accounts(sub2_health)")
+
+        # Drop legacy UNIQUE constraint on accounts.email so multiple Sub2 workspaces with the same email coexist 1-to-1
+        ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone()
+        ddl_sql = str(ddl_row["sql"] or "") if ddl_row else ""
+        if "email TEXT NOT NULL UNIQUE" in ddl_sql:
+            cols_ordered = [
+                "id", "email", "password", "totp_secret", "status", "stage", "message", "error_code",
+                "access_token", "refresh_token", "id_token", "token_json", "expires_at", "last_refresh",
+                "plan_type", "chatgpt_account_id", "sub2_pushed_at", "sub2_account_id", "sub2_name",
+                "sub2_message", "sub2_status", "sub2_health", "sub2_schedulable", "sub2_error",
+                "sub2_synced_at", "sub2_last_healed_at", "raw_material", "extra_url",
+                "exported_at", "export_count", "note", "created_at", "updated_at",
+            ]
+            col_csv = ", ".join(cols_ordered)
+            conn.executescript(
+                f"""
+                BEGIN IMMEDIATE;
+                CREATE TABLE accounts_v2 (
+                    id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    password TEXT NOT NULL DEFAULT '',
+                    totp_secret TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    stage TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL DEFAULT '',
+                    error_code TEXT NOT NULL DEFAULT '',
+                    access_token TEXT NOT NULL DEFAULT '',
+                    refresh_token TEXT NOT NULL DEFAULT '',
+                    id_token TEXT NOT NULL DEFAULT '',
+                    token_json TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    last_refresh TEXT NOT NULL DEFAULT '',
+                    plan_type TEXT NOT NULL DEFAULT '',
+                    chatgpt_account_id TEXT NOT NULL DEFAULT '',
+                    sub2_pushed_at TEXT NOT NULL DEFAULT '',
+                    sub2_account_id TEXT NOT NULL DEFAULT '',
+                    sub2_name TEXT NOT NULL DEFAULT '',
+                    sub2_message TEXT NOT NULL DEFAULT '',
+                    sub2_status TEXT NOT NULL DEFAULT '',
+                    sub2_health TEXT NOT NULL DEFAULT '',
+                    sub2_schedulable INTEGER NOT NULL DEFAULT 1,
+                    sub2_error TEXT NOT NULL DEFAULT '',
+                    sub2_synced_at TEXT NOT NULL DEFAULT '',
+                    sub2_last_healed_at TEXT NOT NULL DEFAULT '',
+                    raw_material TEXT NOT NULL DEFAULT '',
+                    extra_url TEXT NOT NULL DEFAULT '',
+                    exported_at TEXT NOT NULL DEFAULT '',
+                    export_count INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO accounts_v2 ({col_csv}) SELECT {col_csv} FROM accounts;
+                DROP TABLE accounts;
+                ALTER TABLE accounts_v2 RENAME TO accounts;
+                COMMIT;
+                """
+            )
+
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(LOWER(email));
+            CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
+            CREATE INDEX IF NOT EXISTS idx_accounts_sub2_health ON accounts(sub2_health);
+            CREATE INDEX IF NOT EXISTS idx_accounts_updated ON accounts(updated_at DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_sub2_id ON accounts(sub2_account_id) WHERE sub2_account_id != '';
+            INSERT OR IGNORE INTO account_materials (email, password, totp_secret, raw_material, extra_url, updated_at)
+            SELECT LOWER(TRIM(email)), password, totp_secret, raw_material, extra_url, updated_at
+              FROM accounts
+             WHERE password != '' AND totp_secret != '';
+            """
+        )
         conn.commit()
 
-    def import_text(self, text: str) -> dict[str, Any]:
+    def import_text(self, text: str, *, pool_only: bool = False) -> dict[str, Any]:
         parsed: list[tuple[str, str, str, str, str]] = []
         invalid_lines: list[int] = []
         for lineno, raw in enumerate(str(text or "").splitlines(), start=1):
@@ -261,28 +345,50 @@ class AccountDB:
 
         inserted = 0
         updated = 0
+        cached_only = 0
         imported_ids: list[str] = []
         now = utc_now()
         conn = self._connect()
         conn.execute("BEGIN IMMEDIATE")
         try:
             for email, password, totp_secret, extra_url, raw_line in parsed:
-                aid = account_id_for_email(email)
-                imported_ids.append(aid)
-                existing = conn.execute("SELECT id FROM accounts WHERE id = ?", (aid,)).fetchone()
-                if existing:
+                norm_email = email.strip().casefold()
+                conn.execute(
+                    """
+                    INSERT INTO account_materials (email, password, totp_secret, raw_material, extra_url, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(email) DO UPDATE SET
+                        password = excluded.password,
+                        totp_secret = excluded.totp_secret,
+                        raw_material = excluded.raw_material,
+                        extra_url = CASE WHEN excluded.extra_url != '' THEN excluded.extra_url ELSE account_materials.extra_url END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (norm_email, password, totp_secret, raw_line, extra_url, now),
+                )
+                existing_rows = conn.execute(
+                    "SELECT id FROM accounts WHERE LOWER(email) = ?",
+                    (norm_email,),
+                ).fetchall()
+                if existing_rows:
                     conn.execute(
                         """
                         UPDATE accounts
                            SET email = ?, password = ?, totp_secret = ?, raw_material = ?,
                                extra_url = CASE WHEN ? != '' THEN ? ELSE extra_url END,
                                updated_at = ?
-                         WHERE id = ?
+                         WHERE LOWER(email) = ?
                         """,
-                        (email, password, totp_secret, raw_line, extra_url, extra_url, now, aid),
+                        (email, password, totp_secret, raw_line, extra_url, extra_url, now, norm_email),
                     )
-                    updated += 1
+                    for r in existing_rows:
+                        imported_ids.append(str(r["id"]))
+                    updated += len(existing_rows)
+                elif pool_only:
+                    cached_only += 1
                 else:
+                    aid = account_id_for_email(email)
+                    imported_ids.append(aid)
                     conn.execute(
                         """
                         INSERT INTO accounts
@@ -302,6 +408,7 @@ class AccountDB:
             "parsed": len(parsed),
             "inserted": inserted,
             "updated": updated,
+            "cached_only": cached_only,
             "imported_ids": list(dict.fromkeys(imported_ids)),
             "invalid": len(invalid_lines),
             "invalid_lines": invalid_lines,
@@ -346,18 +453,39 @@ class AccountDB:
         remote_accounts: list[dict[str, Any]],
         *,
         create_missing_shells: bool = True,
+        prune_non_sub2: bool = False,
     ) -> dict[str, int]:
-        """Match and persist Sub2API pool states into local accounts table."""
+        """Match and persist Sub2API pool states 1-to-1 by sub2_account_id into local accounts table."""
         conn = self._connect()
         now = utc_now()
         matched = 0
         created_shells = 0
         needs_relogin = 0
         missing_material = 0
+        pruned = 0
         seen_sub2_ids: list[str] = []
 
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # Preserve all local materials before updating/pruning
+            conn.execute(
+                """
+                INSERT INTO account_materials (email, password, totp_secret, raw_material, extra_url, updated_at)
+                SELECT LOWER(TRIM(email)), password, totp_secret, raw_material, extra_url, updated_at
+                  FROM accounts
+                 WHERE password != '' AND totp_secret != ''
+                ON CONFLICT(email) DO UPDATE SET
+                    password = excluded.password,
+                    totp_secret = excluded.totp_secret,
+                    raw_material = CASE WHEN excluded.raw_material != '' THEN excluded.raw_material ELSE account_materials.raw_material END,
+                    extra_url = CASE WHEN excluded.extra_url != '' THEN excluded.extra_url ELSE account_materials.extra_url END,
+                    updated_at = excluded.updated_at
+                WHERE excluded.updated_at >= account_materials.updated_at
+                """
+            )
+            mat_rows = conn.execute("SELECT email, password, totp_secret, raw_material, extra_url FROM account_materials").fetchall()
+            mat_map = {str(r["email"]): dict(r) for r in mat_rows}
+
             for item in remote_accounts:
                 sid = str(item.get("sub2_account_id") or "").strip()
                 if not sid:
@@ -375,23 +503,33 @@ class AccountDB:
                 if rem_health == "needs_relogin":
                     needs_relogin += 1
 
-                row = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE sub2_account_id = ?", (sid,)).fetchone()
+                cached_mat = mat_map.get(rem_email, {})
+                row = conn.execute("SELECT id, password, totp_secret, raw_material, extra_url FROM accounts WHERE sub2_account_id = ?", (sid,)).fetchone()
                 if row is None and rem_email:
-                    row = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE LOWER(email) = ?", (rem_email,)).fetchone()
-                if row is None and rem_org:
-                    cands = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE chatgpt_account_id = ?", (rem_org,)).fetchall()
-                    if len(cands) == 1:
-                        row = cands[0]
+                    # Only claim an unattached local row (sub2_account_id = '') so another workspace's row is never overwritten
+                    row = conn.execute(
+                        "SELECT id, password, totp_secret, raw_material, extra_url FROM accounts WHERE sub2_account_id = '' AND LOWER(email) = ?",
+                        (rem_email,),
+                    ).fetchone()
 
                 if row is not None:
                     matched += 1
-                    has_mat = bool(row["password"] and row["totp_secret"])
-                    if not has_mat:
+                    pw = str(row["password"] or "") or str(cached_mat.get("password") or "")
+                    sec = str(row["totp_secret"] or "") or str(cached_mat.get("totp_secret") or "")
+                    raw_mat = str(row["raw_material"] or "") or str(cached_mat.get("raw_material") or "")
+                    ex_url = str(row["extra_url"] or "") or str(cached_mat.get("extra_url") or "")
+                    if not (pw and sec):
                         missing_material += 1
                     conn.execute(
                         """
                         UPDATE accounts
-                           SET sub2_account_id = ?,
+                           SET email = CASE WHEN ? != '' THEN ? ELSE email END,
+                               password = ?,
+                               totp_secret = ?,
+                               raw_material = ?,
+                               extra_url = ?,
+                               sub2_account_id = ?,
+                               sub2_name = ?,
                                sub2_pushed_at = CASE WHEN sub2_pushed_at = '' THEN ? ELSE sub2_pushed_at END,
                                sub2_status = ?,
                                sub2_health = ?,
@@ -399,61 +537,76 @@ class AccountDB:
                                sub2_error = ?,
                                sub2_synced_at = ?,
                                plan_type = CASE WHEN plan_type = '' AND ? != '' THEN ? ELSE plan_type END,
-                               chatgpt_account_id = CASE WHEN chatgpt_account_id = '' AND ? != '' THEN ? ELSE chatgpt_account_id END,
+                               chatgpt_account_id = CASE WHEN ? != '' THEN ? ELSE chatgpt_account_id END,
                                updated_at = ?
                          WHERE id = ?
                         """,
-                        (sid, now, rem_status, rem_health, rem_sched, rem_err, now, rem_plan, rem_plan, rem_org, rem_org, now, row["id"]),
+                        (
+                            rem_email, rem_email,
+                            pw, sec, raw_mat, ex_url,
+                            sid, rem_name, now,
+                            rem_status, rem_health, rem_sched, rem_err, now,
+                            rem_plan, rem_plan,
+                            rem_org, rem_org,
+                            now, row["id"],
+                        ),
                     )
                 elif create_missing_shells:
                     shell_email = rem_email or f"sub2_{sid}@remote.local"
-                    aid = account_id_for_email(shell_email)
-                    existing_shell = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE id = ?", (aid,)).fetchone()
-                    if existing_shell:
+                    aid = account_id_for_sub2(sid)
+                    pw = str(cached_mat.get("password") or "")
+                    sec = str(cached_mat.get("totp_secret") or "")
+                    raw_mat = str(cached_mat.get("raw_material") or "")
+                    ex_url = str(cached_mat.get("extra_url") or "")
+                    has_mat = bool(pw and sec)
+                    if has_mat:
                         matched += 1
-                        if not (existing_shell["password"] and existing_shell["totp_secret"]):
-                            missing_material += 1
-                        conn.execute(
-                            """
-                            UPDATE accounts
-                               SET sub2_account_id = ?, sub2_pushed_at = ?, sub2_status = ?, sub2_health = ?,
-                                   sub2_schedulable = ?, sub2_error = ?, sub2_synced_at = ?, updated_at = ?
-                             WHERE id = ?
-                            """,
-                            (sid, now, rem_status, rem_health, rem_sched, rem_err, now, now, aid),
-                        )
                     else:
-                        created_shells += 1
                         missing_material += 1
-                        conn.execute(
-                            """
-                            INSERT INTO accounts (
-                                id, email, password, totp_secret, status, stage, message,
-                                plan_type, chatgpt_account_id, sub2_pushed_at, sub2_account_id,
-                                sub2_status, sub2_health, sub2_schedulable, sub2_error, sub2_synced_at,
-                                note, created_at, updated_at
-                            ) VALUES (?, ?, '', '', 'pending', '仅Sub2记录', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                aid,
-                                shell_email,
-                                rem_err or (f"来自 Sub2API #{sid}" + (f" ({rem_name})" if rem_name and rem_name != shell_email else "")),
-                                rem_plan,
-                                rem_org,
-                                now,
-                                sid,
-                                rem_status,
-                                rem_health,
-                                rem_sched,
-                                rem_err,
-                                now,
-                                f"Sub2#{sid}" if not rem_email else "",
-                                now,
-                                now,
-                            ),
-                        )
+                    created_shells += 1
+                    conn.execute(
+                        """
+                        INSERT INTO accounts (
+                            id, email, password, totp_secret, raw_material, extra_url,
+                            status, stage, message,
+                            plan_type, chatgpt_account_id, sub2_pushed_at, sub2_account_id, sub2_name,
+                            sub2_status, sub2_health, sub2_schedulable, sub2_error, sub2_synced_at,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            aid,
+                            shell_email,
+                            pw, sec, raw_mat, ex_url,
+                            "已匹配2FA" if has_mat else "仅Sub2记录",
+                            rem_err or (f"来自 Sub2API #{sid}" + (f" ({rem_name})" if rem_name and rem_name != shell_email else "")),
+                            rem_plan,
+                            rem_org,
+                            now,
+                            sid,
+                            rem_name,
+                            rem_status,
+                            rem_health,
+                            rem_sched,
+                            rem_err,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
 
-            if seen_sub2_ids:
+            if prune_non_sub2:
+                if seen_sub2_ids:
+                    placeholders = ",".join("?" for _ in seen_sub2_ids)
+                    cur = conn.execute(
+                        f"DELETE FROM accounts WHERE sub2_account_id = '' OR sub2_account_id NOT IN ({placeholders})",
+                        seen_sub2_ids,
+                    )
+                else:
+                    cur = conn.execute("DELETE FROM accounts")
+                pruned = int(cur.rowcount or 0)
+                conn.execute("DELETE FROM account_logs WHERE account_id NOT IN (SELECT id FROM accounts)")
+            elif seen_sub2_ids:
                 placeholders = ",".join("?" for _ in seen_sub2_ids)
                 conn.execute(
                     f"""
@@ -474,7 +627,38 @@ class AccountDB:
             "created_shells": created_shells,
             "needs_relogin": needs_relogin,
             "missing_material": missing_material,
+            "pruned": pruned,
         }
+
+    def prune_non_sub2_accounts(self) -> int:
+        conn = self._connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO account_materials (email, password, totp_secret, raw_material, extra_url, updated_at)
+                SELECT LOWER(TRIM(email)), password, totp_secret, raw_material, extra_url, updated_at
+                  FROM accounts
+                 WHERE password != '' AND totp_secret != ''
+                ON CONFLICT(email) DO UPDATE SET
+                    password = excluded.password,
+                    totp_secret = excluded.totp_secret,
+                    raw_material = CASE WHEN excluded.raw_material != '' THEN excluded.raw_material ELSE account_materials.raw_material END,
+                    extra_url = CASE WHEN excluded.extra_url != '' THEN excluded.extra_url ELSE account_materials.extra_url END,
+                    updated_at = excluded.updated_at
+                WHERE excluded.updated_at >= account_materials.updated_at
+                """
+            )
+            cur = conn.execute("DELETE FROM accounts WHERE sub2_account_id = ''")
+            conn.execute("DELETE FROM account_logs WHERE account_id NOT IN (SELECT id FROM accounts)")
+            conn.execute("COMMIT")
+            deleted = int(cur.rowcount or 0)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        if deleted:
+            self._bump()
+        return deleted
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, *, include_secrets: bool = False) -> dict[str, Any]:
@@ -498,6 +682,7 @@ class AccountDB:
             "chatgpt_account_id": str(d.get("chatgpt_account_id") or ""),
             "sub2_pushed_at": str(d.get("sub2_pushed_at") or ""),
             "sub2_account_id": str(d.get("sub2_account_id") or ""),
+            "sub2_name": str(d.get("sub2_name") or ""),
             "sub2_message": str(d.get("sub2_message") or ""),
             "sub2_status": str(d.get("sub2_status") or ""),
             "sub2_health": str(d.get("sub2_health") or ""),
@@ -577,10 +762,10 @@ class AccountDB:
         q = str(query or "").strip().lower()
         if q:
             clauses.append(
-                "(LOWER(email) LIKE ? OR LOWER(message) LIKE ? OR LOWER(sub2_error) LIKE ? OR LOWER(plan_type) LIKE ? OR LOWER(note) LIKE ? OR LOWER(sub2_account_id) LIKE ?)"
+                "(LOWER(email) LIKE ? OR LOWER(sub2_name) LIKE ? OR LOWER(message) LIKE ? OR LOWER(sub2_error) LIKE ? OR LOWER(plan_type) LIKE ? OR LOWER(note) LIKE ? OR LOWER(sub2_account_id) LIKE ?)"
             )
             like = f"%{q}%"
-            params.extend([like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order_by = (
@@ -641,7 +826,12 @@ class AccountDB:
         return self._row_to_dict(row, include_secrets=include_secrets) if row else None
 
     def get_by_email(self, email: str, *, include_secrets: bool = False) -> dict[str, Any] | None:
-        return self.get_account(account_id_for_email(email), include_secrets=include_secrets)
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT * FROM accounts WHERE id = ? OR LOWER(email) = ? ORDER BY updated_at DESC LIMIT 1",
+            (account_id_for_email(email), email.strip().casefold()),
+        ).fetchone()
+        return self._row_to_dict(row, include_secrets=include_secrets) if row else None
 
     def update_status(
         self,

@@ -165,7 +165,12 @@ class OAuthBatchScheduler:
         """Pull Sub2API OpenAI OAuth pool and match with local accounts."""
         client = self.make_sub2_client()
         remote = client.list_openai_accounts(page_size=100)
-        summary = self.db.sync_sub2_pool(remote, create_missing_shells=create_missing_shells)
+        pool_only = self.settings.get_bool("SUB2_POOL_ONLY", False)
+        summary = self.db.sync_sub2_pool(
+            remote,
+            create_missing_shells=create_missing_shells,
+            prune_non_sub2=pool_only,
+        )
         now = utc_now()
         with self._lock:
             self._patrol_state["last_sync_at"] = now
@@ -430,6 +435,7 @@ class OAuthBatchScheduler:
                             stage_cb=_stage,
                             log=lambda m: self.db.append_log(account_id, m),
                             cancel_event=cancel_event,
+                            target_workspace_id=str(acc.get("chatgpt_account_id") or ""),
                             **pk_args,
                         )
                         if proxy:

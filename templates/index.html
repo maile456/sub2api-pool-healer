@@ -248,6 +248,9 @@
           <label class="inline-check" title="调用 apply-oauth-credentials 覆写凭证后，自动触发 Sub2 官方 Test 接口验活">
             <input type="checkbox" id="cfgVerifyAfterHeal" checked> 重登修复后自动调用 Sub2 Test 验活
           </label>
+          <label class="inline-check" title="开启后同步号池时自动清理未在中转站内的本地多余账号（2FA 底料仍保留在匹配库中用于自动补齐）">
+            <input type="checkbox" id="cfgSub2PoolOnly"> 仅保留中转站号池（同步时自动清理非 Sub2 本地账号）
+          </label>
           <label class="inline-check" title="开启后每间隔设定秒数自动拉取 Sub2 号池并将 401/失效且有本地 2FA 的账号加入自愈队列（429 限流不重登）">
             <input type="checkbox" id="cfgAutoPatrol"> 启用后台定时自动巡检（401 自愈）
           </label>
@@ -508,6 +511,6 @@
 
   <div id="rowActionMenu" class="row-menu" hidden></div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=20261211_3"></script>
+  <script src="/static/app.js?v=20261211_4"></script>
 </body>
 </html>

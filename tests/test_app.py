@@ -515,6 +515,95 @@ def test_sub2_test_account_model_fallback():
     assert res["model_id"] == "gpt-6.1-sol"
 
 
+def test_sub2_pool_only_and_multi_workspace_same_email(tmp_path: Path):
+    remote_items = [
+        {
+            "id": 201,
+            "name": "Workspace A",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "active",
+            "schedulable": True,
+            "credentials": {"email": "shared@example.com", "chatgpt_account_id": "ws_a"},
+        },
+        {
+            "id": 202,
+            "name": "Workspace B",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "error",
+            "schedulable": False,
+            "error_message": "401 token_expired",
+            "credentials": {"email": "shared@example.com", "chatgpt_account_id": "ws_b"},
+        },
+    ]
+
+    class _PoolOnlyResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _PoolOnlyHttp:
+        def request(self, method, url, **kwargs):
+            return _PoolOnlyResp({"code": 0, "data": {"items": remote_items, "total": len(remote_items), "page": 1, "pages": 1}})
+
+        def close(self):
+            pass
+
+    app, _settings, db = _make_app(
+        tmp_path,
+        env_text="SUB2API_API_BASE=https://sub2.test\nSUB2API_API_KEY=k\nSUB2_POOL_ONLY=true\n",
+        sub2_client_factory=lambda cfg: Sub2ApiClient(cfg, http_client=_PoolOnlyHttp()),
+    )
+    client = app.test_client()
+
+    # Import two materials: one for local-only account, one matching both workspaces
+    imp = client.post(
+        "/api/accounts/import",
+        json={"text": "localonly@example.com----pw0----JBSWY3DPEHPK3PXP\n"},
+    ).get_json()
+    assert imp["cached_only"] == 1
+    assert db.counts()["total"] == 0
+
+    sync1 = client.post("/api/sub2api/sync", json={"create_missing_shells": True}).get_json()
+    assert sync1["remote_total"] == 2
+    assert db.counts()["total"] == 2
+    assert db.counts()["sub2_pushed"] == 2
+
+    rows = client.get("/api/accounts").get_json()["accounts"]
+    assert {r["sub2_account_id"] for r in rows} == {"201", "202"}
+    assert {r["sub2_name"] for r in rows} == {"Workspace A", "Workspace B"}
+
+    # Importing material for shared@example.com fills BOTH #201 and #202
+    imp2 = client.post(
+        "/api/accounts/import",
+        json={"text": "shared@example.com----pw_shared----JBSWY3DPEHPK3PXP\n"},
+    ).get_json()
+    assert imp2["updated"] == 2
+    assert db.counts()["with_material"] == 2
+    assert db.counts()["sub2_healable"] == 1
+
+    # Later if localonly@example.com appears in Sub2API, material auto-matches from account_materials
+    remote_items.append(
+        {
+            "id": 203,
+            "name": "localonly@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "active",
+            "schedulable": True,
+            "credentials": {"email": "localonly@example.com", "chatgpt_account_id": "ws_203"},
+        }
+    )
+    client.post("/api/sub2api/sync", json={"create_missing_shells": True})
+    assert db.counts()["total"] == 3
+    assert db.counts()["with_material"] == 3
+
+
 def test_legacy_sqlite_schema_migration(tmp_path: Path):
     import sqlite3
 

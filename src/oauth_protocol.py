@@ -696,11 +696,19 @@ def _follow_authorize(
     return authorize_url, resp
 
 
-def _pick_workspace_id(ps: ProtocolSession) -> str:
+def _pick_workspace_id(ps: ProtocolSession, *, target_workspace_id: str = "") -> str:
     cookie_payload = ps.auth_session_cookie_payload()
     workspaces = cookie_payload.get("workspaces") if isinstance(cookie_payload, dict) else None
     if not isinstance(workspaces, list) or not workspaces:
         return ""
+    want = str(target_workspace_id or "").strip().lower()
+    if want:
+        matched = next(
+            (w for w in workspaces if isinstance(w, dict) and str(w.get("id") or "").strip().lower() == want),
+            None,
+        )
+        if matched:
+            return str(matched.get("id") or "")
     active = [
         w
         for w in workspaces
@@ -715,8 +723,13 @@ def _pick_workspace_id(ps: ProtocolSession) -> str:
     return str(picked.get("id") or "") if picked else ""
 
 
-def _workspace_select(ps: ProtocolSession, emit: Callable[[str], None]) -> tuple[str, dict[str, Any]]:
-    wid = _pick_workspace_id(ps)
+def _workspace_select(
+    ps: ProtocolSession,
+    emit: Callable[[str], None],
+    *,
+    target_workspace_id: str = "",
+) -> tuple[str, dict[str, Any]]:
+    wid = _pick_workspace_id(ps, target_workspace_id=target_workspace_id)
     if not wid:
         raise ProtocolError("需要选择 workspace，但 oai-client-auth-session 缺少 workspace id", code="workspace_missing")
     emit(f"选择 workspace={wid[:8]}…")
@@ -738,6 +751,7 @@ def _follow_until_codex_callback(
     *,
     expected_redirect_uri: str,
     emit: Callable[[str], None],
+    target_workspace_id: str = "",
 ) -> str:
     current = _resolve(start_url, AUTH_ORIGIN)
     if current.startswith("https://chatgpt.com") and "codex" not in current:
@@ -761,9 +775,9 @@ def _follow_until_codex_callback(
             continue
         if status in (200, 201, 204):
             path_low = urlparse(current).path.lower()
-            if not used_ws_fallback and ("consent" in path_low or "workspace" in path_low) and _pick_workspace_id(ps):
+            if not used_ws_fallback and ("consent" in path_low or "workspace" in path_low) and _pick_workspace_id(ps, target_workspace_id=target_workspace_id):
                 used_ws_fallback = True
-                nxt, _ = _workspace_select(ps, emit)
+                nxt, _ = _workspace_select(ps, emit, target_workspace_id=target_workspace_id)
                 if nxt:
                     if is_codex_redirect_uri(nxt, expected_redirect_uri=expected_redirect_uri):
                         return nxt
@@ -821,6 +835,7 @@ def obtain_codex_callback(
     log: Callable[[str], None] | None = None,
     cancel_event: Any = None,
     session: ProtocolSession | None = None,
+    target_workspace_id: str = "",
 ) -> tuple[str, ProtocolSession]:
     """Run pure-protocol login against a Codex OAuth authorize_url and capture localhost:1455 callback URL."""
     emit = log or (lambda _m: None)
@@ -937,7 +952,7 @@ def obtain_codex_callback(
         return hop, ps
 
     if post_mfa_page == "workspace_select" or "workspace/select" in hop or not hop:
-        nxt, _ = _workspace_select(ps, emit)
+        nxt, _ = _workspace_select(ps, emit, target_workspace_id=target_workspace_id)
         if nxt:
             hop = nxt
     if not hop:
@@ -948,6 +963,7 @@ def obtain_codex_callback(
         hop,
         expected_redirect_uri=expected_redirect_uri,
         emit=emit,
+        target_workspace_id=target_workspace_id,
     )
     extract_callback_params(callback_url, expected_state=expected_state)
     emit(f"已捕获 Codex OAuth 回调 code={digest(callback_url)}")
@@ -1023,6 +1039,7 @@ def fetch_codex_oauth(
     stage_cb: Callable[[str], None] | None = None,
     log: Callable[[str], None] | None = None,
     cancel_event: Any = None,
+    target_workspace_id: str = "",
 ) -> CodexOAuthResult:
     """Full local PKCE Codex OAuth login returning access_token + refresh_token + id_token."""
     emit = log or (lambda _m: None)
@@ -1056,6 +1073,7 @@ def fetch_codex_oauth(
             log=emit,
             cancel_event=cancel_event,
             session=ps,
+            target_workspace_id=target_workspace_id,
         )
         code, _ = extract_callback_params(callback_url, expected_state=state)
         if stage_cb:
