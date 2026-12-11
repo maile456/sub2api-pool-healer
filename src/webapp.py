@@ -27,7 +27,7 @@ from .oauth_protocol import protocol_ready
 from .proxy_chain import ProxyChainManager
 from .scheduler import OAuthBatchScheduler
 from .sentinel import DEFAULT_SENTINEL_SV
-from .sub2api_client import build_codex_auth_bundle, build_sub2api_export_payload
+from .sub2api_client import build_codex_auth_bundle, build_sub2api_export_payload, parse_group_ids
 from .totp import current_totp
 
 _MAX_SSE_CLIENTS = 6
@@ -503,6 +503,7 @@ def create_app(
                     concurrency=sub2_cfg.concurrency,
                     priority=sub2_cfg.priority,
                     proxy_key=sub2_cfg.proxy_key,
+                    group_ids=sub2_cfg.group_ids,
                 )
                 fname = "sub2api-accounts.json"
             else:
@@ -570,6 +571,7 @@ def create_app(
                     "sub2_concurrency": sub2.concurrency,
                     "sub2_priority": sub2.priority,
                     "sub2_proxy_key": sub2.proxy_key,
+                    "sub2_group_ids": ",".join(str(g) for g in sub2.group_ids),
                     "sub2_verify_after_heal": settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True),
                     "sub2_pool_only": settings.get_bool("SUB2_POOL_ONLY", False),
                     "sub2_auto_patrol": patrol["enabled"],
@@ -609,6 +611,8 @@ def create_app(
             updates["SUB2_CONCURRENCY"] = str(max(1, min(20, int(data["sub2_concurrency"] or 3))))
         if "sub2_priority" in data:
             updates["SUB2_PRIORITY"] = str(max(0, min(1000, int(data.get("sub2_priority", 50) or 0))))
+        if "sub2_group_ids" in data:
+            updates["SUB2_GROUP_IDS"] = ",".join(str(g) for g in parse_group_ids(data.get("sub2_group_ids")))
         if "sub2_verify_after_heal" in data:
             updates["SUB2_VERIFY_AFTER_HEAL"] = "true" if data.get("sub2_verify_after_heal") else "false"
         if "sub2_pool_only" in data:

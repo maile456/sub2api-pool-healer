@@ -1124,6 +1124,7 @@ async function loadSettings() {
   $('#cfgSub2Conc').value = settings.sub2_concurrency || 3;
   $('#cfgSub2Priority').value = settings.sub2_priority ?? 50;
   $('#cfgSub2ProxyKey').value = settings.sub2_proxy_key || '';
+  if ($('#cfgSub2GroupIds')) $('#cfgSub2GroupIds').value = settings.sub2_group_ids || '';
   if ($('#cfgVerifyAfterHeal')) $('#cfgVerifyAfterHeal').checked = settings.sub2_verify_after_heal !== false;
   if ($('#cfgSub2PoolOnly')) $('#cfgSub2PoolOnly').checked = Boolean(settings.sub2_pool_only);
   if ($('#cfgAutoPatrol')) $('#cfgAutoPatrol').checked = Boolean(settings.sub2_auto_patrol);
@@ -1165,6 +1166,7 @@ async function saveAllSettings() {
     sub2_concurrency: Number($('#cfgSub2Conc').value) || 3,
     sub2_priority: Number($('#cfgSub2Priority').value ?? 50),
     sub2_proxy_key: $('#cfgSub2ProxyKey').value.trim(),
+    sub2_group_ids: $('#cfgSub2GroupIds')?.value.trim() || '',
     sub2_verify_after_heal: Boolean($('#cfgVerifyAfterHeal')?.checked ?? true),
     sub2_pool_only: Boolean($('#cfgSub2PoolOnly')?.checked ?? false),
     sub2_auto_patrol: Boolean($('#cfgAutoPatrol')?.checked ?? false),

@@ -253,6 +253,7 @@ def test_sub2api_direct_push_and_rest_api(tmp_path: Path):
             "API_TOKEN=tok_sub2\n"
             "SUB2API_API_BASE=https://sub2.test\n"
             "SUB2API_API_KEY=key_abc\n"
+            "SUB2_GROUP_IDS=2\n"
         ),
         callback_runner=fake_cb_runner,
         sub2_client_factory=lambda cfg: Sub2ApiClient(
@@ -278,7 +279,11 @@ def test_sub2api_direct_push_and_rest_api(tmp_path: Path):
     body = r.get_json()
     assert body["sub2_account_id"] == "sub2_999"
     assert db.counts()["sub2_pushed"] == 1
-    assert any(u.endswith("/create-from-oauth") and b["code"] == "ac_sub2_code" for _m, u, b in posted_requests if b)
+    assert any(
+        u.endswith("/create-from-oauth") and b["code"] == "ac_sub2_code" and b.get("group_ids") == [2]
+        for _m, u, b in posted_requests
+        if b
+    )
 
 
 def test_proxy_chain_and_router_cooldowns(tmp_path: Path):

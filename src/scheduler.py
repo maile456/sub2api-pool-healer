@@ -17,7 +17,7 @@ from .oauth_protocol import (
 )
 from .proxy_router import ProxyHealthRouter
 from .sentinel import DEFAULT_SENTINEL_SV
-from .sub2api_client import Sub2ApiClient, Sub2ApiConfig
+from .sub2api_client import Sub2ApiClient, Sub2ApiConfig, parse_group_ids
 
 
 class OAuthBatchScheduler:
@@ -91,6 +91,7 @@ class OAuthBatchScheduler:
             concurrency=self.settings.get_int("SUB2_CONCURRENCY", 3, minimum=1, maximum=20),
             priority=self.settings.get_int("SUB2_PRIORITY", 50, minimum=0, maximum=1000),
             proxy_key=self.settings.get("SUB2API_PROXY_KEY", ""),
+            group_ids=tuple(parse_group_ids(self.settings.get("SUB2_GROUP_IDS", ""))),
             timeout=float(self.settings.get_int("SUB2API_TIMEOUT", 20, minimum=5, maximum=120)),
         )
 

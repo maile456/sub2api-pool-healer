@@ -24,9 +24,32 @@ class Sub2ApiConfig:
     concurrency: int = 3
     priority: int = 50
     proxy_key: str = ""
+    group_ids: tuple[int, ...] = ()
     timeout: float = 20.0
     retries: int = 4
     retry_delay: float = 3.0
+
+
+def parse_group_ids(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    tokens: list[Any]
+    if isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        tokens = str(raw).replace("，", ",").split(",")
+    out: list[int] = []
+    for tok in tokens:
+        s = str(tok or "").strip()
+        if not s:
+            continue
+        try:
+            gid = int(s)
+        except ValueError:
+            continue
+        if gid > 0 and gid not in out:
+            out.append(gid)
+    return out
 
 
 def _first_non_empty(*vals: Any) -> str:
@@ -442,6 +465,8 @@ class Sub2ApiClient:
                     body["name"] = name
                 body["concurrency"] = max(1, int(self.cfg.concurrency or 3))
                 body["priority"] = max(0, int(self.cfg.priority if self.cfg.priority is not None else 50))
+                if self.cfg.group_ids:
+                    body["group_ids"] = [int(g) for g in self.cfg.group_ids if int(g) > 0]
                 if str(self.cfg.proxy_key or "").strip():
                     body["proxy_key"] = str(self.cfg.proxy_key).strip()
 
@@ -478,6 +503,7 @@ def build_sub2api_export_payload(
     concurrency: int = 3,
     priority: int = 50,
     proxy_key: str = "",
+    group_ids: tuple[int, ...] | list[int] = (),
 ) -> dict[str, Any]:
     """Build a Sub2API-compatible JSON import bundle from locally fetched OAuth credentials."""
     items: list[dict[str, Any]] = []
@@ -504,6 +530,8 @@ def build_sub2api_export_payload(
             "priority": max(0, int(priority if priority is not None else 50)),
             "credentials": creds,
         }
+        if group_ids:
+            entry["group_ids"] = [int(g) for g in group_ids if int(g) > 0]
         if str(proxy_key or "").strip():
             entry["proxy_key"] = str(proxy_key).strip()
         items.append(entry)
