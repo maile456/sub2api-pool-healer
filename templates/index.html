@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codex OAuth Porter · 纯协议 OAuth · Sub2API 推送台</title>
+  <link rel="stylesheet" href="/static/app.css?v=20261211_2">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">O</div>
+      <div class="brand-text">
+        <strong>Codex OAuth Porter</strong>
+        <span class="brand-sub">纯协议重登 → 拿本地 OAuth (refresh_token) / 直推 Sub2API 入池</span>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="workbench">OAuth 工作台</button>
+      <button class="tab" data-tab="settings">Sub2API 与代理配置</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="sub2Badge" class="pill muted"><span class="dot"></span>Sub2API 未配置</span>
+      <span id="protocolBadge" class="pill"><span class="dot"></span>检测协议栈...</span>
+      <span id="sseBadge" class="pill"><span class="dot"></span>连接中</span>
+      {% if auth_enabled %}
+      <form method="post" action="/logout" style="margin:0"><button class="btn ghost sm" type="submit">退出</button></form>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== TAB 1: WORKBENCH ==================== -->
+    <section id="tab-workbench" class="tab-panel active">
+      <div class="stage-strip">
+        <div class="stage-flow">
+          <button class="stage-card active" data-filter="all">
+            <div class="stage-card-top">
+              <span class="stage-num">全部库存</span>
+              <strong id="cntAll" class="stage-count">0</strong>
+            </div>
+            <div class="stage-sub">含已有 OAuth <b id="cntOAuthSub">0</b></div>
+          </button>
+
+          <button class="stage-card" data-filter="pending_oauth">
+            <div class="stage-card-top">
+              <span class="stage-num">待授权</span>
+              <strong id="cntPendingOAuth" class="stage-count" style="color:#fcd34d">0</strong>
+            </div>
+            <div class="stage-sub">尚未拿 OAuth 或推 Sub2</div>
+          </button>
+
+          <button class="stage-card" data-filter="has_oauth">
+            <div class="stage-card-top">
+              <span class="stage-num">已有 OAuth</span>
+              <div class="stage-count-group">
+                <strong id="cntHasOAuth" class="stage-count good">0</strong>
+                <span id="cntOAuthUnexpBadge" class="mini-badge unexported-pill">未导 0</span>
+              </div>
+            </div>
+            <div class="stage-sub">Plus <b id="cntPlusSub">0</b> · Free <b id="cntFreeSub">0</b></div>
+          </button>
+
+          <button class="stage-card" data-filter="sub2_pushed">
+            <div class="stage-card-top">
+              <span class="stage-num">已推 Sub2API</span>
+              <div class="stage-count-group">
+                <strong id="cntSub2Pushed" class="stage-count purple">0</strong>
+                <span id="cntSub2UnexpBadge" class="mini-badge unexported-pill">未导 0</span>
+              </div>
+            </div>
+            <div class="stage-sub">已直推后端入池</div>
+          </button>
+
+          <button class="stage-card" data-filter="unexported">
+            <div class="stage-card-top">
+              <span class="stage-num">未导出库</span>
+              <strong id="cntUnexported" class="stage-count" style="color:#93c5fd">0</strong>
+            </div>
+            <div class="stage-sub">含 OAuth 未导 <b id="cntOAuthUnexpSub">0</b></div>
+          </button>
+        </div>
+
+        <div class="stage-side-pills">
+          <button class="pill filter stage-side-btn" data-filter="plus">Plus 账号 <b id="cntPlus">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="free">Free 账号 <b id="cntFree">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="phone_required" id="pillPhoneReq" title="首次 Codex OAuth 触发 add_phone 需要手机接码的账号">需手机验证 <b id="cntPhoneReq">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="failed" id="pillFailed">异常 <b id="cntFailed">0</b></button>
+        </div>
+      </div>
+
+      <!-- Unified Workbench Action Bar -->
+      <div class="card action-bar-card">
+        <div class="action-bar-row">
+          <div class="action-bar-left">
+            <div class="stage-controls">
+              <div class="stage-subrow">
+                <button id="btnOpenImportModal" class="btn">+ 导入账号</button>
+                <button id="btnRunLocal" class="btn primary" title="纯协议登录 Codex OAuth + PKCE 换回完整 refresh_token / access_token / id_token">🔑 拿本地 OAuth</button>
+                <button id="btnRunSub2" class="btn amber" title="通过 Sub2API generate-auth-url 协议登录后直接提交 create-from-oauth 入池">🚀 直推 Sub2API</button>
+                <button id="btnRunRefresh" class="btn good sm" title="使用已保存 refresh_token 1 秒极速刷新 access_token 与套餐">1s 刷 Token</button>
+                <label class="inline-check" title="未勾选账号时，跳过已完成目标动作的账号">
+                  <input type="checkbox" id="chkOnlyUnfinished" checked> 仅跑未完成
+                </label>
+                <label class="bar-conc" title="并发线程数">
+                  <span>并发</span>
+                  <input id="barConc" type="number" min="1" max="20" value="3">
+                </label>
+                <label class="bar-conc" title="失败自动换代理重试次数">
+                  <span>重试</span>
+                  <input id="barRetry" type="number" min="0" max="5" value="2">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="action-bar-right">
+            <span id="runnerBadge" class="pill"><span class="dot"></span>空闲</span>
+            <div class="search-box">
+              <input id="searchInput" type="search" placeholder="搜索邮箱 / 状态 / Sub2 ID… (/)">
+            </div>
+            <button id="btnStopAny" class="btn danger sm" hidden>停止任务</button>
+            <button id="btnDeleteSelected" class="btn danger sm" hidden>删除已选 (0)</button>
+          </div>
+        </div>
+
+        <div class="stage-controls stage-export-row">
+          <div class="stage-subrow">
+            <div class="quota-inline" title="按顺序提取账号；0 表示提取当前条件全部账号">
+              <span>提取</span>
+              <input id="expTakeLimit" type="number" min="0" max="500" value="0">
+              <span>个</span>
+            </div>
+            <div class="preset-group">
+              <button class="btn xs ghost exp-limit-preset" data-limit="1">1</button>
+              <button class="btn xs ghost exp-limit-preset" data-limit="3">3</button>
+              <button class="btn xs ghost exp-limit-preset" data-limit="5">5</button>
+              <button class="btn xs ghost exp-limit-preset" data-limit="10">10</button>
+              <button class="btn xs ghost exp-limit-preset" data-limit="0">全部</button>
+            </div>
+            <input id="expShipNote" class="note-input" type="text" placeholder="出货备注（可选）" maxlength="80">
+            <label class="inline-check" title="快捷复制导出时仅包含已有本地 OAuth Token 的账号">
+              <input type="checkbox" id="chkExpOnlyOAuth" checked> 仅已有 OAuth
+            </label>
+            <label class="inline-check" title="仅复制与导出未导出过的账号（导出次数 = 0）">
+              <input type="checkbox" id="chkExpOnlyUnexported" checked> 仅未导出
+            </label>
+            <button id="btnQuickCopyExport" class="btn primary">⚡ 复制 Sub2 JSON (<span id="btnQuickCopyCnt">0</span>)</button>
+            <button id="btnOpenExportModal" class="btn sm">自定义导出</button>
+            <button id="btnExportCsv" class="btn sm">对账单 CSV</button>
+          </div>
+        </div>
+
+        <div id="selectionToolbar" class="selection-toolbar" hidden>
+          <span class="sel-label">已选 <strong id="selCountBadge">0</strong> 个</span>
+          <button id="btnSelClear" class="btn xs ghost">清空勾选</button>
+          <span class="sel-sep"></span>
+          <button id="btnSelLocal" class="btn sm primary">拿本地 OAuth</button>
+          <button id="btnSelSub2" class="btn sm amber">直推 Sub2API</button>
+          <button id="btnSelRefresh" class="btn sm good">1s 刷 Token</button>
+          <span class="sel-sep"></span>
+          <button id="btnSelMarkExp" class="btn sm">标为已导出</button>
+          <button id="btnSelMarkUnexp" class="btn sm">标为未导出</button>
+          <button id="btnSelExport" class="btn sm">批量导出</button>
+        </div>
+
+        <div id="runnerProgressWrap" class="progress-wrap" hidden style="margin-top:10px;margin-bottom:0">
+          <div class="progress-track"><div id="runnerProgressBar" class="progress-bar" style="width:0%"></div></div>
+          <div id="runnerProgressText" class="progress-meta"></div>
+        </div>
+        <div id="stageSelectionHint" class="muted" style="margin-top:6px;font-size:11.5px"></div>
+      </div>
+
+      <!-- Unified Account Table -->
+      <div class="card table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="col-check"><input id="checkAll" type="checkbox" title="全选当前列表（支持 Shift 连续勾选）"></th>
+                <th>账号 / 资产标签</th>
+                <th>套餐 / Token 效期</th>
+                <th>状态 / 实时进度</th>
+                <th>最近更新</th>
+                <th class="col-actions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="accountsBody">
+              <tr><td colspan="6" class="empty">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: SUB2API + SETTINGS + PROXY + API ==================== -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Sub2API 直推对接配置</h2>
+          <span id="sub2ConfigBadge" class="pill muted">未配置</span>
+        </div>
+        <div class="form-grid">
+          <label>Sub2API 服务基址（API Base）
+            <input id="cfgSub2Base" placeholder="https://sub2.example.com">
+          </label>
+          <label>Admin API Key
+            <input id="cfgSub2Key" type="password" placeholder="留空保持不变 / 不带鉴权">
+          </label>
+          <label>鉴权 Header 名
+            <input id="cfgSub2Header" placeholder="x-api-key">
+          </label>
+          <label>鉴权前缀（选填）
+            <input id="cfgSub2Prefix" placeholder="留空不加前缀（如 Bearer）">
+          </label>
+          <label>生成授权地址路径
+            <input id="cfgSub2AuthPath" placeholder="/api/v1/admin/openai/generate-auth-url">
+          </label>
+          <label>提交 OAuth 建号路径
+            <input id="cfgSub2CbPath" placeholder="/api/v1/admin/openai/create-from-oauth">
+          </label>
+          <label>回调 Payload 模式
+            <select id="cfgSub2PayloadMode">
+              <option value="create_from_oauth">create_from_oauth（创建账号）</option>
+              <option value="exchange_code">exchange_code（仅交换凭证）</option>
+              <option value="callback_url">callback_url（整条回调 URL）</option>
+              <option value="redirect_url">redirect_url（redirect_url 字段）</option>
+            </select>
+          </label>
+          <label>入池默认并发（concurrency）
+            <input id="cfgSub2Conc" type="number" min="1" max="20" value="3">
+          </label>
+          <label>账号优先级（priority）
+            <input id="cfgSub2Priority" type="number" min="0" max="1000" value="50">
+          </label>
+          <label>代理键 proxy_key（选填）
+            <input id="cfgSub2ProxyKey" placeholder="留空不绑定 Sub2API 代理键">
+          </label>
+        </div>
+        <div class="row-actions" style="margin-top:14px">
+          <button id="btnTestSub2" class="btn good">测试 Sub2API 连通</button>
+          <button id="btnSaveSettingsSub2" class="btn primary">保存配置</button>
+          <span id="sub2TestHint" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>协议栈与代理池配置</h2>
+          <span id="proxyHealthBadge" class="pill muted">代理池未配置</span>
+        </div>
+        <div class="form-grid">
+          <label>协议指纹地区
+            <select id="cfgLocale">
+              <option value="">默认（美国 en-US）</option>
+              <option value="us">美国 en-US</option>
+              <option value="jp">日本 ja-JP</option>
+              <option value="sg">新加坡 en-SG</option>
+              <option value="hk">香港 zh-HK</option>
+              <option value="tw">台湾 zh-TW</option>
+              <option value="gb">英国 en-GB</option>
+              <option value="de">德国 de-DE</option>
+            </select>
+          </label>
+          <label>最大并发数
+            <input id="cfgMaxConc" type="number" min="1" max="20" value="5">
+          </label>
+          <label>默认失败重试次数
+            <input id="cfgRetry" type="number" min="0" max="5" value="2">
+          </label>
+          <label>单次超时（秒）
+            <input id="cfgTimeout" type="number" min="10" max="180" value="30">
+          </label>
+          <label>自定义 User-Agent（选填）
+            <input id="cfgUA" placeholder="留空使用内置 Chrome 131 / macOS 画像">
+          </label>
+          <label>REST API Token（选填）
+            <input id="cfgApiToken" type="password" placeholder="留空不校验 Bearer Token">
+          </label>
+          <label>WebUI 管理员密码（选填）
+            <input id="cfgWebuiPassword" type="password" placeholder="留空仅本机免密访问">
+          </label>
+          <label>Sentinel SDK 版本（sv）
+            <input id="cfgSentinelSv" placeholder="20260219f9f6">
+          </label>
+          <label>Sentinel PoW 最大尝试次数
+            <input id="cfgPowAttempts" type="number" min="1000" max="5000000" step="1000" value="500000">
+          </label>
+        </div>
+        <label class="block-label"><span>代理池（每行一个，如 <code>http://127.0.0.1:7897</code>）</span>
+          <textarea id="cfgProxyPool" rows="4" placeholder="http://127.0.0.1:7897"></textarea>
+        </label>
+        <div id="proxyNodesGrid" class="proxy-nodes-grid"></div>
+        <div class="row-actions">
+          <button id="btnSaveSettings" class="btn primary">保存配置</button>
+          <button id="btnProbeProxies" class="btn good" title="并发向 auth.openai.com/oauth/authorize 探活，自动将 403 CF 脏 IP 打上冷却">探活测速（踢除 CF 脏 IP）</button>
+          <span id="settingsHint" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>内置单进程二跳链式代理</h2>
+          <span id="chainBadge" class="pill muted">未启用</span>
+        </div>
+        <p class="muted">适用于经由本地代理第一跳中转海外住宅代理，单进程多线程异步转发，带 60s 坏节点自动冷却。</p>
+        <div class="form-grid">
+          <label>第一跳代理（逗号或换行分隔，支持多节点自动容错）
+            <input id="chainFirstHop" placeholder="http://127.0.0.1:7897">
+          </label>
+          <label>本地监听起始端口
+            <input id="chainBasePort" type="number" min="1024" max="65000" value="31300">
+          </label>
+        </div>
+        <label class="block-label"><span>第二跳上游住宅代理（每行一条 <code>http://user:pass@host:port</code>）</span>
+          <textarea id="chainUpstreams" rows="4" placeholder="http://user:pass@proxy.example.com:1000"></textarea>
+        </label>
+        <div class="row-actions">
+          <button id="btnStartChain" class="btn primary">启动并写入代理池</button>
+          <button id="btnStopChain" class="btn danger" hidden>停止链式代理</button>
+          <span id="chainHint" class="muted"></span>
+        </div>
+      </div>
+
+      <details class="card">
+        <summary class="card-head" style="cursor:pointer;list-style:none">
+          <h2>程序化 REST API 接口文档（点击展开）</h2>
+          <span class="pill">JSON</span>
+        </summary>
+        <p class="muted" style="margin-top:8px">支持直接由脚本调用 <code>/api/v1/oauth</code> 实时拿本地 Token 或直推 Sub2API（若配置了 API Token 请加请求头 <code>Authorization: Bearer &lt;token&gt;</code>）。</p>
+        <div class="api-block">
+          <div class="api-block-head">
+            <h3><span class="method post">POST</span> <code>/api/v1/oauth</code> — 纯协议登录拿 OAuth (local) 或直推 Sub2API (sub2)</h3>
+            <button class="btn ghost xs" data-copy-target="apiCurl1">复制</button>
+          </div>
+          <pre id="apiCurl1" class="code-block"></pre>
+        </div>
+        <div class="api-block">
+          <div class="api-block-head">
+            <h3><span class="method post">POST</span> <code>/api/v1/refresh</code> — 1 秒用 refresh_token 刷新 Token</h3>
+            <button class="btn ghost xs" data-copy-target="apiCurl2">复制</button>
+          </div>
+          <pre id="apiCurl2" class="code-block"></pre>
+        </div>
+        <div class="api-block">
+          <div class="api-block-head">
+            <h3><span class="method get">GET</span> <code>/api/v1/token/&lt;email&gt;</code> — 读取已保存 OAuth 凭证</h3>
+            <button class="btn ghost xs" data-copy-target="apiCurl3">复制</button>
+          </div>
+          <pre id="apiCurl3" class="code-block"></pre>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <!-- IMPORT MODAL -->
+  <dialog id="importModal" class="modal">
+    <div class="modal-head">
+      <div class="title-group">
+        <h3>导入账号</h3>
+        <span id="importLiveCount" class="mini-badge">粘贴即自动识别</span>
+      </div>
+      <button class="btn ghost sm" onclick="document.getElementById('importModal').close()">关闭 (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <textarea id="importText" rows="8" placeholder="支持直接粘贴 3 段或 4 段格式（自动忽略说明文字与分割线）：&#10;alice@example.com----YourPassword123----JBSWY3DPEHPK3PXP"></textarea>
+      <div class="row-actions" style="margin-top:10px">
+        <label class="inline-check" title="选择点「导入并立即执行」后执行的模式">
+          <span>执行方式：</span>
+          <select id="selImportMode" style="width:auto;padding:4px 10px">
+            <option value="local">拿本地 OAuth（抓 refresh_token + access_token）</option>
+            <option value="sub2">直推 Sub2API（直接创建账号入池）</option>
+          </select>
+        </label>
+      </div>
+      <div class="row-actions" style="margin-top:12px">
+        <button id="btnImportAndRun" class="btn primary" disabled>导入并拿本地 OAuth</button>
+        <button id="btnImport" class="btn" disabled>仅导入</button>
+        <button id="btnClearImport" class="btn ghost sm" hidden>清空</button>
+        <span id="importHint" class="muted"></span>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- TOKEN MODAL -->
+  <dialog id="tokenModal" class="modal">
+    <div class="modal-head">
+      <h3 id="tokenModalTitle">Codex OAuth 凭证详情</h3>
+      <button class="btn ghost sm" onclick="document.getElementById('tokenModal').close()">关闭 (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div id="tokenMetaStrip" class="meta-strip"></div>
+      <div class="row-actions" style="margin:10px 0">
+        <button id="btnCopyRefreshToken" class="btn primary sm">复制 refresh_token</button>
+        <button id="btnCopyAccessToken" class="btn sm">复制 access_token</button>
+        <button id="btnCopyTokenJson" class="btn sm">复制完整 JSON</button>
+      </div>
+      <pre id="tokenJsonPre" class="code-block tall"></pre>
+    </div>
+  </dialog>
+
+  <!-- MATERIAL & LIVE 2FA MODAL -->
+  <dialog id="materialModal" class="modal">
+    <div class="modal-head">
+      <h3 id="materialModalTitle">原始素材 &amp; 实时 2FA</h3>
+      <button id="btnCloseMaterial" class="btn ghost sm">关闭 (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div class="totp-box">
+        <div>
+          <div class="muted" style="font-size:12px">当前实时 2FA 验证码（30秒自动刷新）</div>
+          <div style="display:flex;align-items:baseline;gap:12px;margin-top:4px">
+            <span id="matTotpCode" class="totp-code">------</span>
+            <span id="matTotpCountdown" class="pill good">剩余 30s</span>
+          </div>
+          <div class="progress-track" style="margin-top:8px;height:5px">
+            <div id="matTotpBar" class="progress-bar" style="width:100%"></div>
+          </div>
+        </div>
+        <button id="btnCopyTotpCode" class="btn primary">复制 2FA 码</button>
+      </div>
+      <div class="row-actions" style="margin:12px 0;flex-wrap:wrap">
+        <button id="btnCopy3Part" class="btn primary sm">一键复制 账密2FA</button>
+        <button id="btnCopyRawMat" class="btn sm">复制原始完整素材</button>
+        <button id="btnCopyMatEmail" class="btn sm">复制邮箱</button>
+        <button id="btnCopyMatPass" class="btn sm">复制密码</button>
+        <button id="btnCopyMatSecret" class="btn sm">复制 2FA 密钥</button>
+        <a id="btnOpenExtraUrl" class="btn good sm" target="_blank" rel="noopener noreferrer" hidden style="text-decoration:none">打开取码链接 ↗</a>
+      </div>
+      <label class="block-label" style="margin-top:6px">原始导入素材
+        <pre id="matRawPre" class="code-block" style="max-height:110px"></pre>
+      </label>
+    </div>
+  </dialog>
+
+  <!-- LOGS MODAL -->
+  <dialog id="logsModal" class="modal">
+    <div class="modal-head">
+      <h3 id="logsModalTitle">运行日志</h3>
+      <div style="display:flex;gap:8px;align-items:center">
+        <label class="inline-check"><input type="checkbox" id="logsAutoFollow" checked> 实时滚动</label>
+        <button id="btnCopyLogs" class="btn ghost sm">复制日志</button>
+        <button id="btnCloseLogs" class="btn ghost sm">关闭 (Esc)</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <pre id="logsPre" class="code-block tall logs-pre"></pre>
+    </div>
+  </dialog>
+
+  <!-- EXPORT MODAL -->
+  <dialog id="exportModal" class="modal">
+    <div class="modal-head">
+      <h3>导出 Sub2API / Codex OAuth 凭证（自动记录导出次数）</h3>
+      <button class="btn ghost sm" onclick="document.getElementById('exportModal').close()">关闭 (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div class="row-actions" style="margin-bottom:10px;align-items:center;flex-wrap:wrap">
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted)">格式
+          <select id="exportModalFormat" style="width:auto;min-width:265px;padding:6px 10px">
+            <option value="sub2api_json">Sub2API 批量导入 JSON（sub2api-data）</option>
+            <option value="codex_auth_json">Codex / CLIProxyAPI 凭证数组 JSON</option>
+            <option value="refresh_token">refresh_token（email----refresh_token）</option>
+            <option value="access_token">access_token（email----access_token）</option>
+            <option value="accounts_2fa">账密 2FA（email----pass----2fa）</option>
+            <option value="accounts_2fa_plan">账密 2FA + 套餐</option>
+            <option value="raw">原始完整素材（含第 4 段链接）</option>
+          </select>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="exportModalOnlyUnexported" checked> 仅未导出
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="exportModalOnlyOAuth" checked> 仅已有 OAuth
+        </label>
+        <div class="quota-inline" title="0 表示提取全部符合条件账号">
+          <span>前</span>
+          <input id="exportModalLimit" type="number" min="0" max="500" value="0">
+          <span>条</span>
+        </div>
+        <input id="exportModalNote" class="note-input" type="text" placeholder="出货备注（可选）" maxlength="80">
+        <span id="exportModalCount" class="mini-badge">共 0 条</span>
+      </div>
+      <textarea id="exportModalText" rows="10" readonly style="width:100%;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;background:#060b16;color:#e2e8f0;border:1px solid var(--border);border-radius:10px;padding:10px 12px"></textarea>
+      <div class="row-actions" style="margin-top:10px">
+        <button id="btnExportModalCopyMark" class="btn primary">一键复制并标记已导出 (次数 +1)</button>
+        <button id="btnExportModalCopyOnly" class="btn">仅复制（不计导出次数）</button>
+        <button id="btnExportModalDownload" class="btn good">下载文件并标记已导出</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="rowActionMenu" class="row-menu" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js?v=20261211_2"></script>
+</body>
+</html>

@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import base64
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from src.config import Settings, parse_proxy_pool
+from src.db import AccountDB, parse_account_line
+from src.oauth_protocol import (
+    CODEX_CLIENT_ID,
+    CodexOAuthResult,
+    ProtocolError,
+    build_codex_authorize_url,
+    extract_callback_params,
+    generate_pkce,
+    is_codex_redirect_uri,
+    parse_id_token,
+)
+from src.proxy_chain import ProxyChainManager, _is_hop_in_cooldown, _is_http_200, _mark_hop_failed, _mark_hop_ok
+from src.proxy_router import ProxyHealthRouter
+from src.scheduler import OAuthBatchScheduler
+from src.sub2api_client import Sub2ApiClient, Sub2ApiConfig
+from src.totp import current_totp, normalize_totp_secret
+from src.webapp import create_app
+
+
+def _make_fake_jwt(claims: dict) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    pl = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).rstrip(b"=").decode("ascii")
+    return f"{hdr}.{pl}.sig"
+
+
+def _make_app(tmp_path: Path, *, env_text: str = "", **sched_kwargs):
+    if env_text:
+        (tmp_path / ".env").write_text(env_text, encoding="utf-8")
+    settings = Settings(project_root=tmp_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
+    db = AccountDB(settings.db_path)
+    sched = OAuthBatchScheduler(settings, db, **sched_kwargs)
+    app = create_app(settings, db=db, scheduler=sched)
+    app.config["TESTING"] = True
+    return app, settings, db
+
+
+def test_pkce_callback_and_id_token_parsing():
+    verifier, challenge = generate_pkce()
+    assert len(verifier) > 40 and "=" not in challenge
+    url = build_codex_authorize_url("st_123", challenge)
+    assert CODEX_CLIENT_ID in url
+    assert "localhost%3A1455%2Fauth%2Fcallback" in url
+
+    cb = "http://localhost:1455/auth/callback?code=ac_test_999&state=st_123"
+    assert is_codex_redirect_uri(cb) is True
+    assert extract_callback_params(cb, expected_state="st_123") == ("ac_test_999", "st_123")
+    with pytest.raises(ProtocolError):
+        extract_callback_params("http://localhost:1455/auth/callback?code=ac_1&state=wrong", expected_state="st_123")
+
+    idt = _make_fake_jwt(
+        {
+            "email": "User@Example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc_org_1",
+                "chatgpt_plan_type": "plus",
+            },
+        }
+    )
+    claims = parse_id_token(idt)
+    assert claims == {"email": "user@example.com", "account_id": "acc_org_1", "plan_type": "plus"}
+
+    assert normalize_totp_secret("jbsw y3dp ehp k3pxp") == "JBSWY3DPEHPK3PXP"
+    assert len(current_totp("JBSWY3DPEHPK3PXP")) == 6
+    assert parse_account_line("alice@example.com----pw1----JBSWY3DPEHPK3PXP----https://mail.test/c")[0] == "alice@example.com"
+
+
+def test_local_oauth_refresh_phone_required_and_exports(tmp_path: Path):
+    calls: list[dict] = []
+
+    def fake_fetch(*, email, password, totp_secret, proxy="", **kwargs):
+        calls.append({"kind": "local", "email": email, "proxy": proxy})
+        if email == "plus@example.com" and len(calls) == 1:
+            raise ProtocolError("CF 403", code="challenge_blocked", retryable=True)
+        if email == "phone@example.com":
+            raise ProtocolError("触发 add_phone", code="phone_required", retryable=False)
+        plan = "plus" if email.startswith("plus") else "free"
+        return CodexOAuthResult(
+            email=email,
+            access_token=f"at_{email}",
+            refresh_token=f"rt_{email}",
+            id_token=_make_fake_jwt({"email": email, "https://api.openai.com/auth": {"chatgpt_account_id": f"org_{plan}", "chatgpt_plan_type": plan}}),
+            account_id=f"org_{plan}",
+            plan_type=plan,
+            expires_at="2099-01-01T00:00:00Z",
+            last_refresh="2026-12-11T00:00:00Z",
+        )
+
+    def fake_refresh(*, refresh_token, fallback_email="", proxy="", **kwargs):
+        calls.append({"kind": "refresh", "rt": refresh_token})
+        return CodexOAuthResult(
+            email=fallback_email,
+            access_token=f"at_refreshed_{fallback_email}",
+            refresh_token=f"rt_rotated_{fallback_email}",
+            id_token="",
+            account_id="org_plus",
+            plan_type="plus",
+            expires_at="2099-02-01T00:00:00Z",
+            last_refresh="2026-12-11T01:00:00Z",
+        )
+
+    app, _settings, _db = _make_app(
+        tmp_path,
+        env_text='PROXY_POOL=["http://127.0.0.1:7897","http://127.0.0.1:7898"]\n',
+        oauth_fetcher=fake_fetch,
+        token_refresher=fake_refresh,
+    )
+    client = app.test_client()
+
+    imp = client.post(
+        "/api/accounts/import",
+        json={
+            "text": (
+                "plus@example.com----pw1----JBSWY3DPEHPK3PXP\n"
+                "free@example.com----pw2----JBSWY3DPEHPK3PXP\n"
+                "phone@example.com----pw3----JBSWY3DPEHPK3PXP\n"
+            )
+        },
+    ).get_json()
+    assert imp["inserted"] == 3
+    assert imp["counts"]["pending_oauth"] == 3
+
+    client.post("/api/batch/start", json={"scope": "all", "mode": "local", "concurrency": 1, "retry_limit": 1})
+    for _ in range(100):
+        ov = client.get("/api/overview").get_json()
+        if not ov["batch"]["active"]:
+            break
+        time.sleep(0.05)
+
+    assert ov["counts"]["has_oauth"] == 2
+    assert ov["counts"]["plus"] == 1
+    assert ov["counts"]["free"] == 1
+    assert ov["counts"]["phone_required"] == 1
+
+    # 1s refresh updates rotated refresh_token
+    plus_row = client.get("/api/accounts?filter=plus").get_json()["accounts"][0]
+    client.post("/api/batch/start", json={"account_ids": [plus_row["id"]], "mode": "refresh", "concurrency": 1})
+    for _ in range(80):
+        ov = client.get("/api/overview").get_json()
+        if not ov["batch"]["active"]:
+            break
+        time.sleep(0.05)
+
+    tok_detail = client.get(f"/api/accounts/{plus_row['id']}/token").get_json()
+    assert tok_detail["access_token"] == "at_refreshed_plus@example.com"
+    assert tok_detail["refresh_token"] == "rt_rotated_plus@example.com"
+
+    # Sub2API batch import JSON export
+    exp = client.post(
+        "/api/export",
+        json={"format": "sub2api_json", "filter": "plus", "only_unexported": True, "only_oauth": True, "mark_exported": True, "note": "Sub2批次", "as_json": True},
+    ).get_json()
+    assert exp["count"] == 1
+    parsed_sub2 = json.loads(exp["text"])
+    assert parsed_sub2["type"] == "sub2api-data"
+    assert parsed_sub2["accounts"][0]["credentials"]["refresh_token"] == "rt_rotated_plus@example.com"
+
+    # Second unexported export excludes already exported plus
+    exp2 = client.post(
+        "/api/export",
+        json={"format": "sub2api_json", "filter": "plus", "only_unexported": True, "only_oauth": True, "as_json": True},
+    ).get_json()
+    assert exp2["count"] == 0
+
+    # Codex auth bundle + refresh_token txt + CSV ledger
+    auth_exp = client.post("/api/export", json={"format": "codex_auth_json", "filter": "free", "as_json": True}).get_json()
+    assert json.loads(auth_exp["text"])[0]["type"] == "codex"
+    rt_exp = client.post("/api/export", json={"format": "refresh_token", "filter": "free", "as_json": True}).get_json()
+    assert rt_exp["text"].strip() == "free@example.com----rt_free@example.com"
+    csv_resp = client.post("/api/export", json={"format": "csv"})
+    assert "plus@example.com" in csv_resp.get_data(as_text=True)
+
+
+def test_sub2api_direct_push_and_rest_api(tmp_path: Path):
+    posted_requests: list[tuple[str, str, dict | None]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _FakeSub2Http:
+        def __init__(self):
+            self.cb_calls = 0
+
+        def request(self, method, url, headers=None, data=None, timeout=20):
+            body = json.loads(data) if data else None
+            posted_requests.append((method, url, body))
+            if url.endswith("/generate-auth-url"):
+                return _FakeResp(
+                    200,
+                    {
+                        "data": {
+                            "auth_url": "https://auth.openai.com/oauth/authorize?state=sub2_st_1&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+                            "session_id": "sess_sub2_1",
+                            "state": "sub2_st_1",
+                        }
+                    },
+                )
+            self.cb_calls += 1
+            if self.cb_calls == 1:
+                return _FakeResp(409, {"error": "temporary lock"})
+            return _FakeResp(200, {"data": {"id": "sub2_999", "name": "push@example.com", "message": "created ok"}})
+
+        def close(self):
+            pass
+
+    fake_http = _FakeSub2Http()
+
+    def fake_cb_runner(*, authorize_url, expected_state, **kwargs):
+        assert "sub2_st_1" in authorize_url
+        return f"http://localhost:1455/auth/callback?code=ac_sub2_code&state={expected_state}", None
+
+    app, _settings, db = _make_app(
+        tmp_path,
+        env_text=(
+            "WEBUI_PASSWORD=admin123\n"
+            "API_TOKEN=tok_sub2\n"
+            "SUB2API_API_BASE=https://sub2.test\n"
+            "SUB2API_API_KEY=key_abc\n"
+        ),
+        callback_runner=fake_cb_runner,
+        sub2_client_factory=lambda cfg: Sub2ApiClient(
+            Sub2ApiConfig(**{**cfg.__dict__, "retry_delay": 0.05}),
+            http_client=fake_http,
+        ),
+    )
+    client = app.test_client()
+
+    # Auth guard checks
+    assert client.get("/api/overview").status_code == 401
+    assert client.post("/api/v1/oauth", json={}).status_code == 401
+    assert client.post("/login", data={"password": "admin123"}, follow_redirects=False).status_code == 302
+    assert client.post("/api/sub2api/test", json={}).status_code == 200
+
+    # REST API direct Sub2API push
+    r = client.post(
+        "/api/v1/oauth",
+        headers={"Authorization": "Bearer tok_sub2"},
+        json={"mode": "sub2", "line": "push@example.com----pw1----JBSWY3DPEHPK3PXP"},
+    )
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["sub2_account_id"] == "sub2_999"
+    assert db.counts()["sub2_pushed"] == 1
+    assert any(u.endswith("/create-from-oauth") and b["code"] == "ac_sub2_code" for _m, u, b in posted_requests if b)
+
+
+def test_proxy_chain_and_router_cooldowns(tmp_path: Path):
+    assert parse_proxy_pool('["http://127.0.0.1:7897"]') == ["http://127.0.0.1:7897"]
+    assert _is_http_200("HTTP/1.1 200 Connection established\r\n\r\n") is True
+    assert _is_http_200("HTTP/1.1 407 Proxy Auth Required\r\n\r\n") is False
+
+    hop = ("127.0.0.1", 7897, "")
+    _mark_hop_failed(hop)
+    assert _is_hop_in_cooldown(hop) is True
+    _mark_hop_ok(hop)
+    assert _is_hop_in_cooldown(hop) is False
+
+    chain = ProxyChainManager(tmp_path / "chain.json")
+    st = chain.configure(
+        enabled=True,
+        first_hop="http://127.0.0.1:7897",
+        upstreams="http://u1:p1@1.2.3.4:1001",
+        base_port=39300,
+    )
+    try:
+        assert st["running"] is True
+        assert st["active_count"] == 1
+    finally:
+        chain.stop()
+
+    now = [100.0]
+    router = ProxyHealthRouter(clock=lambda: now[0])
+    router.record_failure("http://p1", "HTTP 403 challenge")
+    snap = {item["proxy"]: item for item in router.snapshot(["http://p1", "http://p2"])}
+    assert snap["http://p1"]["cooldown_remaining"] == 120
+    assert snap["http://p2"]["healthy"] is True
