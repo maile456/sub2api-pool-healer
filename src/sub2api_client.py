@@ -1,4 +1,4 @@
-"""Sub2API admin OAuth client and export format builders."""
+"""Sub2API admin client: pool sync, in-place OAuth credential update (apply-oauth-credentials), test & export."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 from curl_cffi import requests as cffi_requests
 
-from .oauth_protocol import CODEX_CLIENT_ID, ProtocolError, extract_callback_params
+from .oauth_protocol import CODEX_CLIENT_ID, CodexOAuthResult, ProtocolError, extract_callback_params
 
 
 @dataclass
@@ -60,8 +60,90 @@ def _is_retryable_sub2_error(status: int, text: str) -> bool:
     return any(k in low for k in ("timeout", "timed out", "connection", "waiting for oauth callback"))
 
 
+_RELOGIN_MARKERS = (
+    "401",
+    "unauthorized",
+    "unauthenticated",
+    "invalid_grant",
+    "refresh_token",
+    "refresh token",
+    "revoked",
+    "token_expired",
+    "token expired",
+    "invalid_token",
+    "re-auth",
+    "reauth",
+    "expired",
+    "authentication failed",
+)
+_DEACTIVATED_MARKERS = ("account_deactivated", "account_deleted", "account_banned", "account_suspended", "banned")
+_RATE_LIMIT_MARKERS = ("429", "rate limit", "rate_limit", "usage limit", "usage_limit", "too many requests", "overload")
+
+
+def classify_sub2_account(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one Sub2API GET /api/v1/admin/accounts item and classify whether 2FA relogin is needed."""
+    creds = raw.get("credentials") if isinstance(raw.get("credentials"), dict) else {}
+    sub2_id = str(raw.get("id") or "").strip()
+    name = str(raw.get("name") or "").strip()
+    cred_email = str(creds.get("email") or "").strip()
+    email = cred_email or (name if "@" in name and " " not in name else "")
+    account_id = str(creds.get("chatgpt_account_id") or creds.get("account_id") or "").strip()
+    plan_type = str(creds.get("plan_type") or "").strip().lower()
+    status = str(raw.get("status") or "").strip().lower() or "active"
+    schedulable = bool(raw.get("schedulable", True))
+    err_msg = str(raw.get("error_message") or "").strip()
+    temp_reason = str(raw.get("temp_unschedulable_reason") or "").strip()
+    combined_err = " | ".join(p for p in (err_msg, temp_reason) if p)
+    low = combined_err.lower()
+
+    has_rate_limit_ts = bool(raw.get("rate_limit_reset_at") or raw.get("overload_until"))
+    if any(k in low for k in _DEACTIVATED_MARKERS):
+        health = "deactivated"
+    elif any(k in low for k in _RELOGIN_MARKERS):
+        health = "needs_relogin"
+    elif any(k in low for k in _RATE_LIMIT_MARKERS) or (has_rate_limit_ts and status != "error"):
+        health = "rate_limited"
+    elif status == "error" or not schedulable or err_msg:
+        health = "error"
+    else:
+        health = "healthy"
+
+    return {
+        "sub2_account_id": sub2_id,
+        "name": name,
+        "email": email.lower(),
+        "chatgpt_account_id": account_id,
+        "plan_type": plan_type,
+        "sub2_status": status,
+        "sub2_schedulable": schedulable,
+        "sub2_error": combined_err[:480],
+        "sub2_health": health,
+    }
+
+
+def build_apply_oauth_payload(res: CodexOAuthResult) -> dict[str, Any]:
+    """Build payload matching Sub2API v0.2.27 ApplyOAuthCredentialsRequest."""
+    creds: dict[str, Any] = {
+        "access_token": res.access_token,
+        "client_id": CODEX_CLIENT_ID,
+    }
+    if res.expires_at:
+        creds["expires_at"] = res.expires_at
+    if res.refresh_token:
+        creds["refresh_token"] = res.refresh_token
+    if res.id_token:
+        creds["id_token"] = res.id_token
+    if res.email:
+        creds["email"] = res.email
+    if res.account_id:
+        creds["chatgpt_account_id"] = res.account_id
+    if res.plan_type:
+        creds["plan_type"] = res.plan_type
+    return {"type": "oauth", "credentials": creds}
+
+
 class Sub2ApiClient:
-    """Thin, testable client for Sub2API OpenAI OAuth endpoints."""
+    """Client for Sub2API OpenAI OAuth creation, pool listing, in-place credential healing, and testing."""
 
     def __init__(self, cfg: Sub2ApiConfig, *, http_client: Any = None):
         self.cfg = cfg
@@ -89,10 +171,13 @@ class Sub2ApiClient:
             headers[auth_header] = f"{prefix} {key}".strip() if prefix else key
         return headers
 
-    def _request_json(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request_raw(self, method: str, path: str, body: dict[str, Any] | None = None, *, accept: str = "application/json") -> tuple[int, str, dict[str, Any]]:
         base = self._base()
         norm_path = "/" + str(path or "").lstrip("/")
         url = f"{base}{norm_path}"
+        headers = self._headers()
+        if accept:
+            headers["Accept"] = accept
         owns_session = self._http is None
         sess = self._http or cffi_requests.Session()
         try:
@@ -100,7 +185,7 @@ class Sub2ApiClient:
                 resp = sess.request(
                     method.upper(),
                     url,
-                    headers=self._headers(),
+                    headers=headers,
                     data=None if body is None else json.dumps(body, ensure_ascii=False),
                     timeout=float(self.cfg.timeout or 20.0),
                 )
@@ -112,6 +197,7 @@ class Sub2ApiClient:
                 ) from exc
 
             status = int(getattr(resp, "status_code", 0) or 0)
+            raw_text = str(getattr(resp, "text", "") or "")
             try:
                 payload = resp.json()
             except Exception:
@@ -125,7 +211,7 @@ class Sub2ApiClient:
                         payload.get("detail"),
                         payload.get("reason"),
                     )
-                text_snip = msg or str(getattr(resp, "text", "") or "")[:300]
+                text_snip = msg or raw_text[:300]
                 retryable = _is_retryable_sub2_error(status, text_snip)
                 raise ProtocolError(
                     f"Sub2API {method.upper()} {norm_path} 失败 HTTP {status}: {text_snip}",
@@ -133,13 +219,111 @@ class Sub2ApiClient:
                     status=status,
                     retryable=retryable,
                 )
-            return payload if isinstance(payload, dict) else {}
+            return status, raw_text, payload if isinstance(payload, dict) else {}
         finally:
             if owns_session:
                 try:
                     sess.close()
                 except Exception:
                     pass
+
+    def _request_json(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        _, _, payload = self._request_raw(method, path, body)
+        return payload
+
+    def list_openai_accounts(self, *, page_size: int = 100, status_filter: str = "") -> list[dict[str, Any]]:
+        """Pull all OpenAI OAuth accounts from GET /api/v1/admin/accounts."""
+        items_out: list[dict[str, Any]] = []
+        page = 1
+        psize = max(10, min(200, int(page_size or 100)))
+        while True:
+            q = f"/api/v1/admin/accounts?platform=openai&type=oauth&page={page}&page_size={psize}&sort_by=id&sort_order=asc"
+            if status_filter:
+                q += f"&status={status_filter}"
+            payload = self._request_json("GET", q)
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if raw_items is None and isinstance(data, list):
+                raw_items = data
+            if not isinstance(raw_items, list) or not raw_items:
+                break
+            for item in raw_items:
+                if isinstance(item, dict):
+                    items_out.append(classify_sub2_account(item))
+            total_pages = int(data.get("pages") or 1) if isinstance(data, dict) else 1
+            if page >= total_pages or len(raw_items) < psize:
+                break
+            page += 1
+        return items_out
+
+    def probe_pool_access(self) -> dict[str, Any]:
+        payload = self._request_json("GET", "/api/v1/admin/accounts?platform=openai&type=oauth&page=1&page_size=5")
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        total = int(data.get("total") or 0) if isinstance(data, dict) else 0
+        return {"ok": True, "pool_total": total}
+
+    def apply_oauth_credentials(self, sub2_account_id: str | int, oauth_res: CodexOAuthResult) -> dict[str, Any]:
+        """Atomically overwrite OAuth credentials on an existing Sub2API account (preserves settings & invalidates cache)."""
+        aid = str(sub2_account_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        body = build_apply_oauth_payload(oauth_res)
+        return self._request_json("POST", f"/api/v1/admin/accounts/{aid}/apply-oauth-credentials", body)
+
+    def set_schedulable(self, sub2_account_id: str | int, schedulable: bool = True) -> dict[str, Any]:
+        aid = str(sub2_account_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        return self._request_json("POST", f"/api/v1/admin/accounts/{aid}/schedulable", {"schedulable": bool(schedulable)})
+
+    def clear_error(self, sub2_account_id: str | int) -> dict[str, Any]:
+        aid = str(sub2_account_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        return self._request_json("POST", f"/api/v1/admin/accounts/{aid}/clear-error", {})
+
+    def test_account(self, sub2_account_id: str | int) -> dict[str, Any]:
+        """Run POST /api/v1/admin/accounts/:id/test and parse its SSE TestEvent stream."""
+        aid = str(sub2_account_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        _, raw_text, payload = self._request_raw(
+            "POST",
+            f"/api/v1/admin/accounts/{aid}/test",
+            {},
+            accept="text/event-stream, application/json",
+        )
+        if payload and "code" in payload and int(payload.get("code") or 0) == 0:
+            return {"ok": True, "message": "Sub2API 连通测试通过"}
+
+        last_err = ""
+        completed_ok: bool | None = None
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s.startswith("data:"):
+                continue
+            chunk = s[5:].strip()
+            if not chunk:
+                continue
+            try:
+                ev = json.loads(chunk)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "").lower()
+            if ev_type == "error":
+                last_err = str(ev.get("error") or ev.get("message") or "test failed")
+                completed_ok = False
+            elif ev_type == "test_complete":
+                completed_ok = bool(ev.get("success", True))
+                if not completed_ok:
+                    last_err = str(ev.get("error") or ev.get("message") or "test_complete failed")
+        if completed_ok is True:
+            return {"ok": True, "message": "Sub2API Test 验活绿灯通过"}
+        if completed_ok is False:
+            return {"ok": False, "error": last_err or "Sub2API Test 验活失败"}
+        return {"ok": True, "message": "已提交 Sub2API Test"}
 
     def generate_auth_url(self) -> dict[str, Any]:
         path = str(self.cfg.auth_url_path or "/api/v1/admin/openai/generate-auth-url").strip()

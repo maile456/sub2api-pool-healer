@@ -1,4 +1,4 @@
-"""Flask WebUI + REST API + SSE application for Codex OAuth Porter."""
+"""Flask WebUI + REST API + SSE application for Codex OAuth Porter (Sub2API Pool Edition)."""
 from __future__ import annotations
 
 import csv
@@ -85,7 +85,7 @@ def create_app(
         chain.start_from_config()
     except Exception:
         pass
-    runner = scheduler or OAuthBatchScheduler(settings, store)
+    runner = scheduler or OAuthBatchScheduler(settings, store, start_patrol_thread=True)
     sse_lock = threading.Lock()
     sse_active = {"count": 0}
 
@@ -172,6 +172,7 @@ def create_app(
             "batch": runner.overview(),
             "protocol": {"available": ok, "engine": "protocol" if ok else "", "reason": reason},
             "sub2api": {"configured": bool(sub2_cfg.api_base.strip()), "api_base": sub2_cfg.api_base},
+            "patrol": runner.patrol_status(),
             "proxies": runner.proxy_router.snapshot(pool),
             "proxy_chain": chain.status(),
         }
@@ -291,7 +292,7 @@ def create_app(
         if not acc:
             return jsonify({"ok": False, "error": "account not found"}), 404
         try:
-            totp_code = current_totp(acc["totp_secret"])
+            totp_code = current_totp(acc["totp_secret"]) if acc.get("totp_secret") else ""
         except Exception:
             totp_code = ""
         return jsonify(
@@ -303,8 +304,10 @@ def create_app(
                 "totp_secret": acc["totp_secret"],
                 "totp_code": totp_code,
                 "extra_url": acc.get("extra_url") or "",
-                "raw_material": acc.get("raw_material") or f"{acc['email']}----{acc['password']}----{acc['totp_secret']}",
-                "line_3part": f"{acc['email']}----{acc['password']}----{acc['totp_secret']}",
+                "raw_material": acc.get("raw_material") or (
+                    f"{acc['email']}----{acc['password']}----{acc['totp_secret']}" if acc.get("has_material") else acc["email"]
+                ),
+                "line_3part": f"{acc['email']}----{acc['password']}----{acc['totp_secret']}" if acc.get("has_material") else "",
             }
         )
 
@@ -314,6 +317,26 @@ def create_app(
         if not acc:
             return jsonify({"ok": False, "error": "account not found"}), 404
         return jsonify({"ok": True, "email": acc["email"], "logs": store.get_logs(account_id, limit=200)})
+
+    @app.post("/api/accounts/<account_id>/sub2-test")
+    def api_account_sub2_test(account_id: str):
+        acc = store.get_account(account_id, include_secrets=False)
+        if not acc:
+            return jsonify({"ok": False, "error": "account not found"}), 404
+        sub2_id = str(acc.get("sub2_account_id") or "").strip()
+        if not sub2_id:
+            return jsonify({"ok": False, "error": "该账号尚未关联 Sub2API ID"}), 400
+        client = runner.make_sub2_client()
+        try:
+            res = client.test_account(sub2_id)
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or ("测试通过" if ok else "测试失败"))
+            store.append_log(account_id, f"Sub2 #{sub2_id} Test 验活: {msg}", level="INFO" if ok else "WARNING")
+            store.save_sub2_pushed(account_id, sub2_account_id=sub2_id, message=msg, healed=False, verified_ok=ok)
+            return jsonify({"ok": ok, "message": msg, "error": "" if ok else msg})
+        except Exception as exc:
+            store.append_log(account_id, f"Sub2 #{sub2_id} Test 调用失败: {exc}", level="ERROR")
+            return jsonify({"ok": False, "error": str(exc)}), 502
 
     @app.post("/api/accounts/mark-exported")
     def api_accounts_mark_exported():
@@ -334,10 +357,37 @@ def create_app(
             return jsonify({"ok": False, "error": "account not found"}), 404
         return jsonify({"ok": True, "id": account_id, "note": note})
 
+    @app.post("/api/sub2api/sync")
+    def api_sub2api_sync():
+        data = request.get_json(silent=True) or {}
+        create_shells = bool(data.get("create_missing_shells", True))
+        try:
+            summary = runner.sync_pool(create_missing_shells=create_shells)
+            return jsonify({"ok": True, **summary, "counts": store.counts()})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+
+    @app.post("/api/sub2api/patrol")
+    def api_sub2api_patrol():
+        data = request.get_json(silent=True) or {}
+        if bool(data.get("run_now")):
+            try:
+                res = runner.patrol_once()
+                return jsonify({"ok": True, **res, "patrol": runner.patrol_status(), "counts": store.counts()})
+            except Exception as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 502
+        enabled = data.get("enabled") if "enabled" in data else None
+        interval = data.get("interval_seconds") if "interval_seconds" in data else None
+        st = runner.configure_patrol(
+            enabled=bool(enabled) if enabled is not None else None,
+            interval_seconds=int(interval) if interval is not None else None,
+        )
+        return jsonify({"ok": True, "patrol": st})
+
     @app.post("/api/batch/start")
     def api_batch_start():
         data = request.get_json(silent=True) or {}
-        mode = str(data.get("mode") or "local").strip().lower()
+        mode = str(data.get("mode") or "heal_sub2").strip().lower()
         ids = data.get("account_ids") if isinstance(data.get("account_ids"), list) else None
         scope = str(data.get("scope") or "all").strip().lower()
         only_unfinished = bool(data.get("only_unfinished", False))
@@ -348,11 +398,25 @@ def create_app(
             rows = store.list_accounts(status_filter=scope, include_secrets=False)
             if mode == "refresh":
                 rows = [r for r in rows if r.get("has_refresh_token")]
+            elif mode == "heal_sub2":
+                rows = [r for r in rows if r.get("has_material")]
+                if only_unfinished:
+                    if scope == "sub2_needs_relogin":
+                        rows = [r for r in rows if r.get("sub2_health") == "needs_relogin"]
+                    else:
+                        rows = [
+                            r
+                            for r in rows
+                            if r.get("sub2_health") in {"needs_relogin", "error"} or not r.get("sub2_account_id")
+                        ]
             elif only_unfinished:
+                rows = [r for r in rows if r.get("has_material")]
                 if mode == "sub2":
-                    rows = [r for r in rows if not r.get("has_sub2")]
+                    rows = [r for r in rows if not r.get("sub2_account_id")]
                 else:
                     rows = [r for r in rows if not r.get("has_oauth")]
+            else:
+                rows = [r for r in rows if r.get("has_material")]
             target_ids = [r["id"] for r in rows]
 
         try:
@@ -402,19 +466,18 @@ def create_app(
             buf = io.StringIO()
             writer = csv.writer(buf)
             writer.writerow(
-                ["email", "plan_type", "has_oauth", "has_sub2", "sub2_account_id", "expires_at", "export_count", "exported_at", "note", "status"]
+                ["email", "plan_type", "sub2_account_id", "sub2_health", "has_oauth", "expires_at", "export_count", "note", "status"]
             )
             for r in rows:
                 writer.writerow(
                     [
                         r.get("email", ""),
                         r.get("plan_type", ""),
-                        "yes" if r.get("has_oauth") else "no",
-                        "yes" if r.get("has_sub2") else "no",
                         r.get("sub2_account_id", ""),
+                        r.get("sub2_health", ""),
+                        "yes" if r.get("has_oauth") else "no",
                         r.get("expires_at", ""),
                         r.get("export_count", 0),
-                        r.get("exported_at", ""),
                         r.get("note", ""),
                         r.get("status", ""),
                     ]
@@ -457,27 +520,25 @@ def create_app(
 
         if fmt == "refresh_token":
             valid_rows = [r for r in rows if r.get("refresh_token")]
-            lines = [f"{r['email']}----{r['refresh_token']}" for r in (valid_rows[:limit] if limit > 0 and not ids else valid_rows)]
+            selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
+            lines = [f"{r['email']}----{r['refresh_token']}" for r in selected_rows]
         elif fmt == "access_token":
             valid_rows = [r for r in rows if r.get("access_token")]
-            lines = [f"{r['email']}----{r['access_token']}" for r in (valid_rows[:limit] if limit > 0 and not ids else valid_rows)]
+            selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
+            lines = [f"{r['email']}----{r['access_token']}" for r in selected_rows]
         elif fmt == "accounts_2fa_plan":
             valid_rows = [r for r in rows if r.get("email") and r.get("password") and r.get("totp_secret")]
-            if limit > 0 and not ids:
-                valid_rows = valid_rows[:limit]
-            lines = [f"{r['email']}----{r['password']}----{r['totp_secret']}----{str(r.get('plan_type') or 'unknown').lower()}" for r in valid_rows]
+            selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
+            lines = [f"{r['email']}----{r['password']}----{r['totp_secret']}----{str(r.get('plan_type') or 'unknown').lower()}" for r in selected_rows]
         elif fmt == "raw":
             valid_rows = [r for r in rows if r.get("raw_material") or (r.get("email") and r.get("password") and r.get("totp_secret"))]
-            if limit > 0 and not ids:
-                valid_rows = valid_rows[:limit]
-            lines = [str(r.get("raw_material") or f"{r['email']}----{r['password']}----{r['totp_secret']}") for r in valid_rows]
+            selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
+            lines = [str(r.get("raw_material") or f"{r['email']}----{r['password']}----{r['totp_secret']}") for r in selected_rows]
         else:
             valid_rows = [r for r in rows if r.get("email") and r.get("password") and r.get("totp_secret")]
-            if limit > 0 and not ids:
-                valid_rows = valid_rows[:limit]
-            lines = [f"{r['email']}----{r['password']}----{r['totp_secret']}" for r in valid_rows]
+            selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
+            lines = [f"{r['email']}----{r['password']}----{r['totp_secret']}" for r in selected_rows]
 
-        selected_rows = valid_rows[:limit] if (limit > 0 and not ids) else valid_rows
         exported_ids = [r["id"] for r in selected_rows]
         if mark_exported and exported_ids:
             store.mark_exported(exported_ids, note=note)
@@ -493,6 +554,7 @@ def create_app(
     @app.get("/api/settings")
     def api_get_settings():
         sub2 = runner.sub2_config()
+        patrol = runner.patrol_status()
         return jsonify(
             {
                 "ok": True,
@@ -507,6 +569,9 @@ def create_app(
                     "sub2_concurrency": sub2.concurrency,
                     "sub2_priority": sub2.priority,
                     "sub2_proxy_key": sub2.proxy_key,
+                    "sub2_verify_after_heal": settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True),
+                    "sub2_auto_patrol": patrol["enabled"],
+                    "sub2_patrol_interval": patrol["interval_seconds"],
                     "browser_locale": settings.get("BROWSER_LOCALE", ""),
                     "fingerprint_ua": settings.get("FINGERPRINT_UA", ""),
                     "sentinel_sv": settings.get("SENTINEL_SV", DEFAULT_SENTINEL_SV),
@@ -542,6 +607,13 @@ def create_app(
             updates["SUB2_CONCURRENCY"] = str(max(1, min(20, int(data["sub2_concurrency"] or 3))))
         if "sub2_priority" in data:
             updates["SUB2_PRIORITY"] = str(max(0, min(1000, int(data.get("sub2_priority", 50) or 0))))
+        if "sub2_verify_after_heal" in data:
+            updates["SUB2_VERIFY_AFTER_HEAL"] = "true" if data.get("sub2_verify_after_heal") else "false"
+        if "sub2_auto_patrol" in data or "sub2_patrol_interval" in data:
+            runner.configure_patrol(
+                enabled=bool(data["sub2_auto_patrol"]) if "sub2_auto_patrol" in data else None,
+                interval_seconds=int(data["sub2_patrol_interval"]) if "sub2_patrol_interval" in data else None,
+            )
         if str(data.get("sub2_api_key") or "").strip():
             updates["SUB2API_API_KEY"] = str(data["sub2_api_key"]).strip()
         if "browser_locale" in data:
@@ -572,13 +644,12 @@ def create_app(
     def api_sub2api_test():
         client = runner.make_sub2_client()
         try:
-            meta = client.generate_auth_url()
+            pool_res = client.probe_pool_access()
             return jsonify(
                 {
                     "ok": True,
-                    "message": f"Sub2API 连通正常（已生成 state={meta['state'][:10]}… session={meta.get('session_id') or '无'}）",
-                    "state": meta["state"],
-                    "has_session_id": bool(meta.get("session_id")),
+                    "message": f"Sub2API 管理接口连通正常（当前号池 OpenAI OAuth 账号共 {pool_res['pool_total']} 个）",
+                    "pool_total": pool_res["pool_total"],
                 }
             )
         except Exception as exc:
@@ -649,9 +720,9 @@ def create_app(
     @app.post("/api/v1/oauth")
     def api_v1_oauth():
         data = request.get_json(silent=True) or {}
-        mode = str(data.get("mode") or "local").strip().lower()
-        if mode not in {"local", "sub2"}:
-            return jsonify({"ok": False, "error": "mode 必须为 local 或 sub2"}), 400
+        mode = str(data.get("mode") or "heal_sub2").strip().lower()
+        if mode not in {"local", "sub2", "heal_sub2"}:
+            return jsonify({"ok": False, "error": "mode 必须为 local / sub2 / heal_sub2"}), 400
         email = str(data.get("email") or "").strip()
         password = str(data.get("password") or "").strip()
         totp_secret = str(data.get("totp_secret") or data.get("totp") or "").strip()
@@ -688,6 +759,7 @@ def create_app(
                 "refresh_token": out.get("refresh_token", ""),
                 "id_token": out.get("id_token", ""),
                 "sub2_account_id": out.get("sub2_account_id", ""),
+                "sub2_health": out.get("sub2_health", ""),
                 "sub2_message": out.get("sub2_message", ""),
             }
         )

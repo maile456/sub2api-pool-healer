@@ -1,4 +1,4 @@
-"""Multi-threaded Codex OAuth batch scheduler (local PKCE, Sub2API direct push, and 1s refresh)."""
+"""Multi-threaded Codex OAuth & Sub2API pool healing scheduler with auto-patrol."""
 from __future__ import annotations
 
 import threading
@@ -21,9 +21,9 @@ from .sub2api_client import Sub2ApiClient, Sub2ApiConfig
 
 
 class OAuthBatchScheduler:
-    """Concurrent OAuth job scheduler supporting local PKCE, Sub2API push, and token refresh."""
+    """Concurrent OAuth + Sub2API pool maintenance scheduler (local, sub2, heal_sub2, refresh)."""
 
-    VALID_MODES = {"local", "sub2", "refresh"}
+    VALID_MODES = {"local", "sub2", "heal_sub2", "refresh"}
 
     def __init__(
         self,
@@ -35,6 +35,7 @@ class OAuthBatchScheduler:
         token_refresher: Callable[..., CodexOAuthResult] | None = None,
         callback_runner: Callable[..., tuple[str, Any]] | None = None,
         sub2_client_factory: Callable[[Sub2ApiConfig], Sub2ApiClient] | None = None,
+        start_patrol_thread: bool = False,
     ):
         self.settings = settings
         self.db = db
@@ -52,7 +53,7 @@ class OAuthBatchScheduler:
         self._state: dict[str, Any] = {
             "active": False,
             "status": "idle",
-            "mode": "local",
+            "mode": "heal_sub2",
             "total": 0,
             "completed": 0,
             "succeeded": 0,
@@ -63,6 +64,20 @@ class OAuthBatchScheduler:
             "finished_at": "",
         }
         self._thread: threading.Thread | None = None
+
+        self._patrol_stop = threading.Event()
+        self._patrol_wake = threading.Event()
+        self._patrol_cooldowns: dict[str, float] = {}
+        self._patrol_state: dict[str, Any] = {
+            "enabled": self.settings.get_bool("SUB2_AUTO_PATROL", False),
+            "interval_seconds": self.settings.get_int("SUB2_PATROL_INTERVAL", 300, minimum=30, maximum=3600),
+            "last_sync_at": "",
+            "last_summary": None,
+            "last_error": "",
+        }
+        self._patrol_thread: threading.Thread | None = None
+        if start_patrol_thread:
+            self.start_patrol_loop()
 
     def sub2_config(self) -> Sub2ApiConfig:
         return Sub2ApiConfig(
@@ -86,11 +101,109 @@ class OAuthBatchScheduler:
         with self._lock:
             return dict(self._state)
 
+    def patrol_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.settings.get_bool("SUB2_AUTO_PATROL", bool(self._patrol_state["enabled"])),
+                "interval_seconds": self.settings.get_int(
+                    "SUB2_PATROL_INTERVAL",
+                    int(self._patrol_state["interval_seconds"]),
+                    minimum=30,
+                    maximum=3600,
+                ),
+                "last_sync_at": self._patrol_state["last_sync_at"],
+                "last_summary": self._patrol_state["last_summary"],
+                "last_error": self._patrol_state["last_error"],
+            }
+
+    def configure_patrol(self, *, enabled: bool | None = None, interval_seconds: int | None = None) -> dict[str, Any]:
+        updates: dict[str, str] = {}
+        if enabled is not None:
+            updates["SUB2_AUTO_PATROL"] = "true" if enabled else "false"
+            with self._lock:
+                self._patrol_state["enabled"] = bool(enabled)
+        if interval_seconds is not None:
+            iv = max(30, min(3600, int(interval_seconds)))
+            updates["SUB2_PATROL_INTERVAL"] = str(iv)
+            with self._lock:
+                self._patrol_state["interval_seconds"] = iv
+        if updates:
+            self.settings.update_env(updates)
+            self._patrol_wake.set()
+            self.db._bump()
+        return self.patrol_status()
+
+    def start_patrol_loop(self) -> None:
+        with self._lock:
+            if self._patrol_thread is not None and self._patrol_thread.is_alive():
+                return
+            self._patrol_stop.clear()
+            self._patrol_thread = threading.Thread(
+                target=self._patrol_worker,
+                name="sub2-auto-patrol",
+                daemon=True,
+            )
+            self._patrol_thread.start()
+
+    def stop_patrol_loop(self) -> None:
+        self._patrol_stop.set()
+        self._patrol_wake.set()
+
+    def _patrol_worker(self) -> None:
+        while not self._patrol_stop.is_set():
+            st = self.patrol_status()
+            if st["enabled"] and self.sub2_config().api_base.strip():
+                try:
+                    self.patrol_once()
+                except Exception as exc:
+                    with self._lock:
+                        self._patrol_state["last_error"] = str(exc)[:300]
+            self._patrol_wake.clear()
+            self._patrol_wake.wait(timeout=float(st["interval_seconds"]))
+
+    def sync_pool(self, *, create_missing_shells: bool = True) -> dict[str, Any]:
+        """Pull Sub2API OpenAI OAuth pool and match with local accounts."""
+        client = self.make_sub2_client()
+        remote = client.list_openai_accounts(page_size=100)
+        summary = self.db.sync_sub2_pool(remote, create_missing_shells=create_missing_shells)
+        now = utc_now()
+        with self._lock:
+            self._patrol_state["last_sync_at"] = now
+            self._patrol_state["last_summary"] = summary
+            self._patrol_state["last_error"] = ""
+        return summary
+
+    def patrol_once(self) -> dict[str, Any]:
+        """Sync Sub2API pool and automatically enqueue 401/token-expired accounts that have local 2FA."""
+        summary = self.sync_pool(create_missing_shells=True)
+        now_mono = time.monotonic()
+        candidates = self.db.list_accounts(status_filter="sub2_needs_relogin", include_secrets=False)
+        ready_ids: list[str] = []
+        for acc in candidates:
+            if not acc.get("has_material"):
+                continue
+            if acc.get("status") in {"queued", "running", "retry_wait", "phone_required"}:
+                continue
+            last_try = self._patrol_cooldowns.get(acc["id"], 0.0)
+            if now_mono - last_try < 900.0:
+                continue
+            self._patrol_cooldowns[acc["id"]] = now_mono
+            ready_ids.append(acc["id"])
+
+        queued = 0
+        if ready_ids:
+            try:
+                self.start_batch(ready_ids, mode="heal_sub2", append=True)
+                queued = len(ready_ids)
+            except Exception:
+                queued = 0
+        return {**summary, "auto_queued": queued}
+
     def start_batch(
         self,
         account_ids: list[str],
         *,
-        mode: str = "local",
+        mode: str = "heal_sub2",
         concurrency: int | None = None,
         retry_limit: int | None = None,
         append: bool = False,
@@ -98,10 +211,10 @@ class OAuthBatchScheduler:
         unique_ids = list(dict.fromkeys(str(x).strip() for x in account_ids if str(x).strip()))
         if not unique_ids:
             raise ValueError("没有可执行的目标账号")
-        eff_mode = str(mode or "local").strip().lower()
+        eff_mode = str(mode or "heal_sub2").strip().lower()
         if eff_mode not in self.VALID_MODES:
             raise ValueError(f"不支持的执行模式: {eff_mode}")
-        if eff_mode == "sub2" and not self.sub2_config().api_base.strip():
+        if eff_mode in {"sub2", "heal_sub2"} and not self.sub2_config().api_base.strip():
             raise ValueError("尚未配置 Sub2API 服务地址，请先前往「Sub2API 与代理配置」填写并保存")
 
         max_conc = self.settings.get_int("MAX_CONCURRENCY", 5, minimum=1, maximum=20)
@@ -168,7 +281,7 @@ class OAuthBatchScheduler:
             self._state["status"] = "stopping"
             return dict(self._state)
 
-    def run_one_sync(self, account_id: str, *, mode: str = "local", retry_limit: int = 1) -> dict[str, Any]:
+    def run_one_sync(self, account_id: str, *, mode: str = "heal_sub2", retry_limit: int = 1) -> dict[str, Any]:
         ok = self._process_account(account_id, mode=mode, retry_limit=retry_limit, cancel_event=None)
         acc = self.db.get_account(account_id, include_secrets=True)
         return {"ok": ok, "account": acc}
@@ -257,8 +370,10 @@ class OAuthBatchScheduler:
             max_attempts = 1 + max(0, int(retry_limit))
             last_error = ""
             last_code = ""
-            sub2_client = self.make_sub2_client() if mode == "sub2" else None
+            needs_sub2 = mode in {"sub2", "heal_sub2"}
+            sub2_client = self.make_sub2_client() if needs_sub2 else None
             pk_args = self._protocol_kwargs()
+            verify_after_heal = self.settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True)
 
             for attempt in range(1, max_attempts + 1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -286,7 +401,7 @@ class OAuthBatchScheduler:
                     if mode == "refresh":
                         rt = str(acc.get("refresh_token") or "").strip()
                         if not rt:
-                            raise ProtocolError("尚未保存 refresh_token，请先拿一次本地 OAuth", code="refresh_token_missing", retryable=False)
+                            raise ProtocolError("尚未保存 refresh_token，请先拿一次 OAuth", code="refresh_token_missing", retryable=False)
                         _stage("1s 刷新 Token")
                         res = self._token_refresher(
                             refresh_token=rt,
@@ -301,7 +416,56 @@ class OAuthBatchScheduler:
                         self.db.save_oauth_result(account_id, res, message="1s 刷新 Token 成功")
                         return True
 
-                    if mode == "sub2":
+                    if not acc.get("has_material"):
+                        raise ProtocolError("缺少本地账密或 2FA 密钥，请先导入对应账密2FA底料", code="missing_material", retryable=False)
+
+                    if mode == "heal_sub2" and acc.get("sub2_account_id"):
+                        assert sub2_client is not None
+                        sub2_id = str(acc["sub2_account_id"])
+                        res = self._oauth_fetcher(
+                            email=email,
+                            password=acc["password"],
+                            totp_secret=acc["totp_secret"],
+                            proxy=proxy,
+                            stage_cb=_stage,
+                            log=lambda m: self.db.append_log(account_id, m),
+                            cancel_event=cancel_event,
+                            **pk_args,
+                        )
+                        if proxy:
+                            self.proxy_router.record_success(proxy)
+                        self.db.save_oauth_result(account_id, res, mark_status=False)
+
+                        _stage("回写 Sub2API 原账号")
+                        self.db.append_log(account_id, f"调用 apply-oauth-credentials 原地更新 Sub2 #{sub2_id}...")
+                        sub2_client.apply_oauth_credentials(sub2_id, res)
+                        if not acc.get("sub2_schedulable", True):
+                            self.db.append_log(account_id, f"恢复 Sub2 #{sub2_id} schedulable=true")
+                            sub2_client.set_schedulable(sub2_id, True)
+
+                        verified_ok: bool | None = None
+                        done_msg = f"Sub2 #{sub2_id} 已重登回写凭证"
+                        if verify_after_heal:
+                            _stage("Sub2 Test 验活")
+                            test_res = sub2_client.test_account(sub2_id)
+                            verified_ok = bool(test_res.get("ok"))
+                            if verified_ok:
+                                done_msg = f"Sub2 #{sub2_id} 重登回写 + Test 验活通过"
+                                self.db.append_log(account_id, done_msg)
+                            else:
+                                done_msg = f"凭证已回写 Sub2 #{sub2_id}，但 Test 未过: {test_res.get('error') or 'unknown'}"
+                                self.db.append_log(account_id, done_msg, level="WARNING")
+
+                        self.db.save_sub2_pushed(
+                            account_id,
+                            sub2_account_id=sub2_id,
+                            message=done_msg,
+                            healed=True,
+                            verified_ok=verified_ok,
+                        )
+                        return bool(verified_ok is not False)
+
+                    if mode in {"sub2", "heal_sub2"}:
                         assert sub2_client is not None
                         _stage("请求 Sub2API 授权")
                         self.db.append_log(account_id, "请求 Sub2API 生成 Codex OAuth 授权地址...")
@@ -319,7 +483,7 @@ class OAuthBatchScheduler:
                             cancel_event=cancel_event,
                             **pk_args,
                         )
-                        _stage("推入 Sub2API")
+                        _stage("新建入池 Sub2API")
                         push_res = sub2_client.submit_oauth_callback(
                             callback_url,
                             session_id=auth_meta.get("session_id") or "",
@@ -334,6 +498,8 @@ class OAuthBatchScheduler:
                             account_id,
                             sub2_account_id=str(push_res.get("id") or ""),
                             message=str(push_res.get("message") or "已推入 Sub2API"),
+                            healed=False,
+                            verified_ok=True,
                         )
                         return True
 

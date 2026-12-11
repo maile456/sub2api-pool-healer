@@ -155,13 +155,15 @@ function updateSelectionUI() {
   if ($('#selectionToolbar')) $('#selectionToolbar').hidden = n === 0;
   if ($('#selCountBadge')) $('#selCountBadge').textContent = String(n);
 
-  if ($('#btnRunLocal')) $('#btnRunLocal').textContent = n ? `🔑 拿 OAuth (${n})` : '🔑 拿本地 OAuth';
-  if ($('#btnRunSub2')) $('#btnRunSub2').textContent = n ? `🚀 推 Sub2 (${n})` : '🚀 直推 Sub2API';
+  if ($('#btnRunHeal')) $('#btnRunHeal').textContent = n ? `⚡ 重登修复 (${n})` : '⚡ 重登修复 Sub2';
+  if ($('#btnRunLocal')) $('#btnRunLocal').textContent = n ? `🔑 仅拿 OAuth (${n})` : '🔑 仅拿 OAuth';
+  if ($('#btnRunSub2')) $('#btnRunSub2').textContent = n ? `🚀 新建入池 (${n})` : '🚀 新建入池';
   if ($('#btnRunRefresh')) $('#btnRunRefresh').textContent = n ? `1s 刷 Token (${n})` : '1s 刷 Token';
 
-  const impMode = $('#selImportMode')?.value || 'local';
+  const impMode = $('#selImportMode')?.value || 'heal_sub2';
   if ($('#btnImportAndRun')) {
-    $('#btnImportAndRun').textContent = impMode === 'sub2' ? '导入并直推 Sub2API' : '导入并拿本地 OAuth';
+    $('#btnImportAndRun').textContent =
+      impMode === 'heal_sub2' ? '导入并重登修复 Sub2' : impMode === 'sub2' ? '导入并新建入池' : '导入并拿本地 OAuth';
   }
 
   if ($('#btnQuickCopyExport')) {
@@ -177,20 +179,21 @@ function updateSelectionUI() {
       const willCopy = Math.min(takeLimit, matchingRows.length);
       $('#btnQuickCopyExport').innerHTML = `⚡ 复制前 ${willCopy} 个 Sub2 JSON`;
     } else {
-      $('#btnQuickCopyExport').innerHTML = `⚡ 复制 Sub2 JSON (<span>${matchingRows.length}</span>)`;
+      $('#btnQuickCopyExport').innerHTML = `⚡ 复制 Sub2 JSON (<span id="btnQuickCopyCnt">${matchingRows.length}</span>)`;
     }
   }
 
   const labels = {
-    all: '全部库存；未勾行时按当前列表运行，「拿本地 OAuth」抓 refresh_token 存本地，「直推 Sub2API」直接推送入池。',
-    pending_oauth: '尚未拿到本地 OAuth 且尚未推送 Sub2API 的账号。',
-    has_oauth: '已获取 Codex OAuth（含 refresh_token）的账号，支持 1 秒刷新及导出 Sub2API JSON。',
-    sub2_pushed: '已直接提交至 Sub2API 创建入池的账号列表。',
+    all: '全部号池；点「🔄 同步号池」可拉取 Sub2API 全量 OAuth 账号并自动按邮箱配对本地 2FA，「⚡ 重登修复 Sub2」原地覆写凭证并测活。',
+    sub2_needs_relogin: 'Sub2API 中处于 401 / Token 失效 / 不可调度异常的账号；配齐 2FA 后点「⚡ 重登修复 Sub2」直接原地恢复。',
+    sub2_healthy: 'Sub2API 中当前健康可调度的 OpenAI OAuth 号池（支持点单行「测活」实时验证）。',
+    missing_material: 'Sub2API 中存在该账号，但本地尚未导入对应的邮箱----密码----2FA；点「+ 导入账密2FA」补齐即可一键自愈。',
+    local_unpushed: '本地已有账密 2FA，尚未在 Sub2API 中匹配的账号；点「🚀 新建入池」可协议重登创建入池。',
+    sub2_rate_limited: 'Sub2API 当前处于 429 限流的账号（限流属于临时配额冷却，巡检不会重登此类账号）。',
+    has_oauth: '本地已保存 Codex OAuth（含 refresh_token）的账号，支持 1 秒刷新与导出 Sub2API JSON。',
     unexported: '尚未导出过的账号（导出次数 = 0），一键复制后自动 +1 防重发。',
-    plus: '已识别为 Plus 订阅的账号。',
-    free: '已识别为 Free 套餐的账号。',
     phone_required: '首次走 Codex OAuth 触发 add_phone 手机验证的账号；接码验证过一次后即可直接纯协议重登。',
-    failed: '上一次执行失败的账号，可点「拿本地 OAuth」或「直推 Sub2API」换出口重试。',
+    failed: '上一次协议执行失败的账号，可勾选或直接点击重跑换代理重试。',
   };
   $('#stageSelectionHint').textContent = n
     ? `已勾选 ${n} 个账号：上方批量按钮与下方快捷工具栏均只作用于这 ${n} 个账号。`
@@ -205,36 +208,52 @@ function renderOverview(ov) {
 
   const textMap = {
     '#cntAll': c.total ?? 0,
-    '#cntOAuthSub': c.has_oauth ?? 0,
-    '#cntPendingOAuth': c.pending_oauth ?? 0,
-    '#cntHasOAuth': c.has_oauth ?? 0,
+    '#cntWithMat': c.with_material ?? 0,
+    '#cntSub2Sub': c.sub2_pushed ?? 0,
+    '#cntNeedsRelogin': c.sub2_needs_relogin ?? 0,
+    '#cntSub2Healthy': c.sub2_healthy ?? 0,
     '#cntPlusSub': c.plus ?? 0,
     '#cntFreeSub': c.free ?? 0,
-    '#cntSub2Pushed': c.sub2_pushed ?? 0,
-    '#cntUnexported': c.unexported ?? 0,
-    '#cntOAuthUnexpSub': c.unexported_oauth ?? 0,
-    '#cntPlus': c.plus ?? 0,
-    '#cntFree': c.free ?? 0,
+    '#cntMissingMat': c.missing_material ?? 0,
+    '#cntLocalUnpushed': c.local_unpushed ?? 0,
+    '#cntRateLimited': c.sub2_rate_limited ?? 0,
+    '#cntHasOAuth': c.has_oauth ?? 0,
     '#cntPhoneReq': c.phone_required ?? 0,
     '#cntFailed': c.failed ?? 0,
+    '#cntUnexported': c.unexported ?? 0,
   };
   Object.entries(textMap).forEach(([sel, val]) => {
     const el = $(sel);
     if (el) el.textContent = val;
   });
 
-  if ($('#cntOAuthUnexpBadge')) {
-    const uo = c.unexported_oauth ?? 0;
-    $('#cntOAuthUnexpBadge').textContent = uo > 0 ? `未导 ${uo}` : '全部已导';
-    $('#cntOAuthUnexpBadge').style.opacity = uo > 0 ? '1' : '0.55';
-  }
-  if ($('#cntSub2UnexpBadge')) {
-    const us = c.unexported_sub2 ?? 0;
-    $('#cntSub2UnexpBadge').textContent = us > 0 ? `未导 ${us}` : '全部已导';
-    $('#cntSub2UnexpBadge').style.opacity = us > 0 ? '1' : '0.55';
+  if ($('#cntHealableBadge')) {
+    const healable = c.sub2_healable ?? 0;
+    $('#cntHealableBadge').textContent = healable > 0 ? `可自愈 ${healable}` : '暂无可自愈';
+    $('#cntHealableBadge').style.opacity = healable > 0 ? '1' : '0.55';
   }
   $('#pillFailed')?.classList.toggle('has-err', (c.failed ?? 0) > 0);
   $('#pillPhoneReq')?.classList.toggle('has-warn', (c.phone_required ?? 0) > 0);
+  $('#pillRateLimited')?.classList.toggle('has-warn', (c.sub2_rate_limited ?? 0) > 0);
+
+  const patrol = ov.patrol || {};
+  const pBadgeEl = $('#patrolBadge');
+  if (pBadgeEl) {
+    const pOn = Boolean(patrol.enabled);
+    pBadgeEl.innerHTML = `<span class="dot"></span>巡检: ${pOn ? `开 (${patrol.interval_seconds || 300}s)` : '关'}`;
+    pBadgeEl.className = `pill pill-btn ${pOn ? 'good' : 'muted'}`;
+  }
+  if ($('#poolSyncHint')) {
+    if (patrol.last_error) {
+      $('#poolSyncHint').textContent = `最近巡检异常: ${patrol.last_error}`;
+    } else if (patrol.last_sync_at) {
+      const s = patrol.last_summary || {};
+      const queued = s.auto_queued ? ` · 已自动送修 ${s.auto_queued} 个` : '';
+      $('#poolSyncHint').textContent = `最近同步: ${fmtTime(patrol.last_sync_at)}${s.remote_total != null ? ` (Sub2 ${s.remote_total} 个${queued})` : ''}`;
+    } else {
+      $('#poolSyncHint').textContent = '';
+    }
+  }
 
   const s2 = ov.sub2api || {};
   const s2El = $('#sub2Badge');
@@ -262,7 +281,8 @@ function renderOverview(ov) {
   const badge = $('#runnerBadge');
   const pWrap = $('#runnerProgressWrap');
   const pct = b.total ? Math.round(((b.completed || 0) / b.total) * 100) : 0;
-  const modeLabel = b.mode === 'sub2' ? '推 Sub2API' : b.mode === 'refresh' ? '1s 刷 Token' : '本地 OAuth';
+  const modeLabel =
+    b.mode === 'heal_sub2' ? '重登修复 Sub2' : b.mode === 'sub2' ? '新建入池' : b.mode === 'refresh' ? '1s 刷 Token' : '本地 OAuth';
   if (active) {
     badge.innerHTML = `<span class="dot"></span>${esc(modeLabel)} ${b.completed}/${b.total}`;
     badge.className = 'pill warn';
@@ -276,12 +296,12 @@ function renderOverview(ov) {
     pWrap.hidden = false;
     $('#runnerProgressBar').style.width = `${pct}%`;
     $('#runnerProgressText').innerHTML = `<span>[上次${esc(modeLabel)}] 进度 ${b.completed} / ${b.total} (${pct}%)</span><span>成功 ${b.succeeded ?? 0} · 失败 ${b.failed ?? 0}</span>`;
-    document.title = 'Codex OAuth Porter · 纯协议 OAuth · Sub2API 推送台';
+    document.title = 'Codex OAuth Porter · Sub2API 号池自愈 · 纯协议 OAuth';
   } else {
     badge.innerHTML = '<span class="dot"></span>空闲';
     badge.className = 'pill';
     pWrap.hidden = true;
-    document.title = 'Codex OAuth Porter · 纯协议 OAuth · Sub2API 推送台';
+    document.title = 'Codex OAuth Porter · Sub2API 号池自愈 · 纯协议 OAuth';
   }
 
   const proxies = Array.isArray(ov.proxies) ? ov.proxies : [];
@@ -310,16 +330,23 @@ function renderOverview(ov) {
 }
 
 function statusPill(acc) {
+  if (acc.status === 'pending' && acc.sub2_account_id) {
+    if (acc.sub2_health === 'needs_relogin') return '<span class="pill bad"><span class="dot"></span>401 / 待重登</span>';
+    if (acc.sub2_health === 'rate_limited') return '<span class="pill warn"><span class="dot"></span>429 限流</span>';
+    if (acc.sub2_health === 'error') return '<span class="pill bad"><span class="dot"></span>Sub2 异常</span>';
+    if (acc.sub2_health === 'healthy') return '<span class="pill good"><span class="dot"></span>Sub2 健康</span>';
+    if (acc.sub2_health === 'deactivated') return '<span class="pill muted"><span class="dot"></span>Sub2 停用</span>';
+  }
   const map = {
-    success: ['good', acc.has_sub2 && !acc.has_oauth ? '已推 Sub2' : '已完成'],
+    success: ['good', acc.sub2_last_healed_at ? '已自愈回写' : acc.has_sub2 && !acc.has_oauth ? '已推 Sub2' : '已完成'],
     running: ['warn', '执行中'],
     queued: ['warn', '排队中'],
     retry_wait: ['warn', '重试等待'],
     phone_required: ['warn', '需手机验证'],
     failed: ['bad', '失败'],
-    pending: ['', '待授权'],
+    pending: ['', acc.has_material ? '待执行' : '缺 2FA 底料'],
   };
-  const [cls, label] = map[acc.status] || ['', acc.status || '待授权'];
+  const [cls, label] = map[acc.status] || ['', acc.status || '待执行'];
   return `<span class="pill ${cls}"><span class="dot"></span>${esc(label)}</span>`;
 }
 
@@ -333,8 +360,31 @@ function statusSubline(acc) {
     const txt = acc.stage || acc.message || '';
     return txt ? `<div class="sub-msg" title="${esc(acc.message || txt)}">${esc(txt)}</div>` : '';
   }
+  if (acc.sub2_error && (acc.sub2_health === 'needs_relogin' || acc.sub2_health === 'error' || acc.sub2_health === 'rate_limited')) {
+    const col = acc.sub2_health === 'rate_limited' ? '#fcd34d' : '#fca5a5';
+    return `<div class="sub-msg" style="color:${col}" title="${esc(acc.sub2_error)}">${esc(acc.sub2_error.length > 44 ? `${acc.sub2_error.slice(0, 44)}…` : acc.sub2_error)}</div>`;
+  }
   const msg = acc.message || acc.stage || '';
   return msg ? `<div class="sub-msg" title="${esc(msg)}">${esc(msg.length > 42 ? `${msg.slice(0, 42)}…` : msg)}</div>` : '';
+}
+
+function sub2HealthBadge(acc) {
+  if (!acc.sub2_account_id && !acc.has_sub2) return '';
+  const sid = acc.sub2_account_id ? `#${esc(acc.sub2_account_id)}` : 'Sub2';
+  const h = acc.sub2_health || '';
+  if (h === 'needs_relogin') {
+    return `<span class="mini-badge" style="background:rgba(239,68,68,.18);color:#fca5a5;border-color:rgba(239,68,68,.4)">Sub2 ${sid} · 401</span>`;
+  }
+  if (h === 'rate_limited') {
+    return `<span class="mini-badge" style="background:rgba(245,158,11,.18);color:#fcd34d;border-color:rgba(245,158,11,.4)">Sub2 ${sid} · 429</span>`;
+  }
+  if (h === 'error') {
+    return `<span class="mini-badge" style="background:rgba(239,68,68,.14);color:#fca5a5;border-color:rgba(239,68,68,.35)">Sub2 ${sid} · 异常</span>`;
+  }
+  if (h === 'healthy') {
+    return `<span class="mini-badge" style="background:rgba(168,85,247,.18);color:#d8b4fe;border-color:rgba(168,85,247,.38)">Sub2 ${sid} · 健康</span>`;
+  }
+  return `<span class="mini-badge" style="background:rgba(168,85,247,.14);color:#d8b4fe;border-color:rgba(168,85,247,.32)">Sub2 ${sid}</span>`;
 }
 
 function renderPlanCell(acc) {
@@ -348,7 +398,7 @@ function renderPlanCell(acc) {
   return `
     ${badge}
     ${cd ? `<div class="sub-msg nowrap-sub" title="${esc(fmtTime(acc.expires_at))}">${esc(cd)}</div>` : ''}
-    ${acc.sub2_account_id ? `<div class="sub-msg nowrap-sub" style="color:#c4b5fd">Sub2 #${esc(acc.sub2_account_id)}</div>` : ''}
+    ${acc.sub2_last_healed_at ? `<div class="sub-msg nowrap-sub" style="color:#86efac" title="最近自愈: ${esc(fmtTime(acc.sub2_last_healed_at))}">已自愈 #${esc(acc.sub2_account_id || '')}</div>` : acc.sub2_account_id ? `<div class="sub-msg nowrap-sub" style="color:#c4b5fd">Sub2 #${esc(acc.sub2_account_id)}${acc.sub2_schedulable === false ? ' · 停调' : ''}</div>` : ''}
   `;
 }
 
@@ -363,7 +413,7 @@ async function loadAccounts() {
   const tbody = $('#accountsBody');
 
   if (!rows.length) {
-    const emptyMsg = currentFilter === 'all' ? '暂无账号，点击上方「+ 导入账号」开始。' : '当前筛选下没有匹配的账号。';
+    const emptyMsg = currentFilter === 'all' ? '暂无账号，点击「+ 导入账密2FA」或「🔄 同步号池」开始。' : '当前筛选下没有匹配的账号。';
     tbody.innerHTML = `<tr><td colspan="6" class="empty">${emptyMsg}</td></tr>`;
     $('#checkAll').checked = false;
     updateSelectionUI();
@@ -372,6 +422,8 @@ async function loadAccounts() {
 
   tbody.innerHTML = rows.map((acc) => {
     const isRunning = ['running', 'queued', 'retry_wait'].includes(acc.status);
+    const hasMat = Boolean(acc.has_material);
+    const needsHeal = acc.sub2_health === 'needs_relogin' || acc.sub2_health === 'error';
     return `
       <tr class="${selectedIds.has(acc.id) ? 'row-selected' : ''}">
         <td><input type="checkbox" class="row-check" data-id="${esc(acc.id)}" ${selectedIds.has(acc.id) ? 'checked' : ''}></td>
@@ -381,9 +433,10 @@ async function loadAccounts() {
             <button class="btn ghost xs" style="flex-shrink:0" data-copy-email="${esc(acc.email)}" title="复制邮箱">复制</button>
           </div>
           <div class="badge-strip">
-            ${acc.has_oauth ? `<span class="mini-badge" style="background:rgba(34,197,94,.16);color:#86efac;border-color:rgba(34,197,94,.35)">${acc.has_refresh_token ? 'OAuth+RT' : 'OAuth'}</span>` : '<span class="mini-badge" style="opacity:.55">无OAuth</span>'}
-            ${acc.has_sub2 ? '<span class="mini-badge" style="background:rgba(168,85,247,.18);color:#d8b4fe;border-color:rgba(168,85,247,.38)">已推Sub2</span>' : ''}
-            ${acc.export_count > 0 ? `<span class="mini-badge" style="background:rgba(59,130,246,.16);color:#93c5fd;border-color:rgba(59,130,246,.35)">已导 ×${acc.export_count}</span>` : '<span class="mini-badge" style="opacity:.5">未导出</span>'}
+            ${hasMat ? '<span class="mini-badge" style="background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.32)">已配2FA</span>' : '<span class="mini-badge" style="background:rgba(245,158,11,.16);color:#fcd34d;border-color:rgba(245,158,11,.36)">缺2FA底料</span>'}
+            ${sub2HealthBadge(acc)}
+            ${acc.has_oauth ? `<span class="mini-badge" style="background:rgba(34,197,94,.16);color:#86efac;border-color:rgba(34,197,94,.35)">${acc.has_refresh_token ? 'OAuth+RT' : 'OAuth'}</span>` : ''}
+            ${acc.export_count > 0 ? `<span class="mini-badge" style="background:rgba(59,130,246,.16);color:#93c5fd;border-color:rgba(59,130,246,.35)">已导 ×${acc.export_count}</span>` : ''}
             ${acc.note ? `<span class="mini-badge note-badge" data-edit-note="${esc(acc.id)}">📝 ${esc(acc.note)}</span>` : `<span class="mini-badge note-badge empty-note" data-edit-note="${esc(acc.id)}">+备注</span>`}
           </div>
         </td>
@@ -392,12 +445,13 @@ async function loadAccounts() {
         <td class="muted nowrap-sub">${esc(fmtTime(acc.updated_at))}</td>
         <td>
           <div class="row-actions-nowrap">
-            ${!isRunning ? `<button class="btn sm ${acc.has_oauth ? '' : 'primary'}" data-run-local="${esc(acc.id)}" title="纯协议重登并获取本地 OAuth refresh_token">${acc.has_oauth ? '重拿' : '拿OAuth'}</button>` : ''}
+            ${!isRunning && hasMat && acc.sub2_account_id ? `<button class="btn sm ${needsHeal ? 'primary' : ''}" data-run-heal="${esc(acc.id)}" title="重登拿新凭证并原地覆写 Sub2 #${esc(acc.sub2_account_id)} + 测活">${needsHeal ? '重登修复' : '重登覆写'}</button>` : ''}
+            ${!isRunning && hasMat && !acc.sub2_account_id ? `<button class="btn sm amber" data-run-sub2="${esc(acc.id)}" title="纯协议重登后新建推入 Sub2API">入池</button>` : ''}
+            ${!isRunning && hasMat ? `<button class="btn sm" data-run-local="${esc(acc.id)}" title="纯协议登录获取本地 OAuth refresh_token">${acc.has_oauth ? '重拿' : '拿OAuth'}</button>` : ''}
             ${!isRunning && acc.has_refresh_token ? `<button class="btn sm good" data-run-refresh="${esc(acc.id)}" title="用 refresh_token 1 秒刷新 access_token">1s刷新</button>` : ''}
-            ${!isRunning ? `<button class="btn sm amber" data-run-sub2="${esc(acc.id)}" title="纯协议重登后直接推入 Sub2API">推Sub2</button>` : ''}
+            ${!isRunning && acc.sub2_account_id ? `<button class="btn sm" data-sub2-test="${esc(acc.id)}" title="调用 Sub2API 官方 SSE Test 测活">测活</button>` : ''}
             ${acc.has_oauth ? `<button class="btn sm primary" data-view-token="${esc(acc.id)}">Token</button>` : ''}
-            <button class="btn sm" data-copy-3part="${esc(acc.id)}" title="一键复制 账密2FA">账密</button>
-            <button class="btn sm" data-material="${esc(acc.id)}" title="原始素材与实时 2FA">素材/2FA</button>
+            ${hasMat ? `<button class="btn sm" data-material="${esc(acc.id)}" title="原始素材与实时 2FA">素材/2FA</button>` : ''}
             <button class="btn sm" data-logs="${esc(acc.id)}" title="查看实时日志">日志</button>
             <button class="btn sm ghost" data-row-menu="${esc(acc.id)}" title="更多单号操作">⋯</button>
           </div>
@@ -434,7 +488,7 @@ $('#selImportMode')?.addEventListener('change', updateSelectionUI);
 
 async function doImport(autoRun) {
   const text = $('#importText').value;
-  const mode = $('#selImportMode')?.value || 'local';
+  const mode = $('#selImportMode')?.value || 'heal_sub2';
   const res = await api('/api/accounts/import', { method: 'POST', body: JSON.stringify({ text }) });
   $('#importHint').textContent = `新增 ${res.inserted} · 更新 ${res.updated}${res.invalid ? ` · 无效 ${res.invalid}` : ''}`;
   $('#importText').value = '';
@@ -474,10 +528,75 @@ async function startBatch(mode, explicitIds = null) {
       append: ids.length > 0,
     }),
   });
-  const label = mode === 'sub2' ? '直推 Sub2API' : mode === 'refresh' ? '1s 刷 Token' : '拿本地 OAuth';
+  const label =
+    mode === 'heal_sub2' ? '重登修复 Sub2' : mode === 'sub2' ? '新建入池' : mode === 'refresh' ? '1s 刷 Token' : '拿本地 OAuth';
   toastQueued(r, `已启动${label}（${conc} 并发）`);
 }
 
+async function syncSub2Pool() {
+  const btn = $('#btnSyncSub2');
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '同步中...'; }
+  try {
+    const res = await api('/api/sub2api/sync', { method: 'POST', body: JSON.stringify({ create_missing_shells: true }) });
+    toast(
+      `已同步 Sub2 ${res.remote_total} 个号：401 待重登 ${res.needs_relogin} · 缺底料 ${res.missing_material}`,
+      3600,
+    );
+    scheduleReload();
+  } catch (e) {
+    toast(e.message, 3600);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function toggleAutoPatrol() {
+  const cur = Boolean(lastOverview?.patrol?.enabled);
+  const next = !cur;
+  const interval = Number($('#cfgPatrolInterval')?.value) || lastOverview?.patrol?.interval_seconds || 300;
+  try {
+    const res = await api('/api/sub2api/patrol', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: next, interval_seconds: interval }),
+    });
+    toast(next ? `已开启后台自动巡检（每 ${res.patrol.interval_seconds}s 检查 401 账号）` : '已关闭后台自动巡检');
+    scheduleReload();
+  } catch (e) {
+    toast(e.message, 3600);
+  }
+}
+
+async function runPatrolNow() {
+  const btn = $('#btnPatrolNow');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/sub2api/patrol', { method: 'POST', body: JSON.stringify({ run_now: true }) });
+    const queued = res.auto_queued || 0;
+    toast(queued > 0 ? `巡检完成：已将 ${queued} 个 401/失效账号送入自愈队列` : `巡检完成：Sub2 共 ${res.remote_total ?? 0} 个号，暂无新增可自愈 401 账号`, 3500);
+    scheduleReload();
+  } catch (e) {
+    toast(e.message, 3600);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testAccountSub2(accountId) {
+  toast('正在触发 Sub2 官方 SSE 测活...');
+  try {
+    const res = await api(`/api/accounts/${encodeURIComponent(accountId)}/sub2-test`, { method: 'POST', body: '{}' });
+    toast(res.ok ? `✅ 测活通过：${res.message || '账号可用'}` : `❌ 测活失败：${res.error || res.message || '未知错误'}`, 3500);
+    scheduleReload();
+  } catch (e) {
+    toast(e.message, 3600);
+  }
+}
+
+$('#btnSyncSub2')?.addEventListener('click', syncSub2Pool);
+$('#patrolBadge')?.addEventListener('click', toggleAutoPatrol);
+$('#btnPatrolNow')?.addEventListener('click', runPatrolNow);
+$('#btnRunHeal')?.addEventListener('click', () => startBatch('heal_sub2').catch((e) => toast(e.message)));
 $('#btnRunLocal').addEventListener('click', () => startBatch('local').catch((e) => toast(e.message)));
 $('#btnRunSub2').addEventListener('click', () => startBatch('sub2').catch((e) => toast(e.message)));
 $('#btnRunRefresh').addEventListener('click', () => startBatch('refresh').catch((e) => toast(e.message)));
@@ -561,6 +680,7 @@ $('#btnSelClear')?.addEventListener('click', () => {
   if ($('#checkAll')) $('#checkAll').checked = false;
   updateSelectionUI();
 });
+$('#btnSelHeal')?.addEventListener('click', () => startBatch('heal_sub2', Array.from(selectedIds)).catch((e) => toast(e.message)));
 $('#btnSelLocal')?.addEventListener('click', () => startBatch('local', Array.from(selectedIds)).catch((e) => toast(e.message)));
 $('#btnSelSub2')?.addEventListener('click', () => startBatch('sub2', Array.from(selectedIds)).catch((e) => toast(e.message)));
 $('#btnSelRefresh')?.addEventListener('click', () => startBatch('refresh', Array.from(selectedIds)).catch((e) => toast(e.message)));
@@ -666,6 +786,9 @@ $('#accountsBody').addEventListener('click', async (e) => {
     return;
   }
 
+  const runHeal = e.target.closest('[data-run-heal]');
+  if (runHeal) { startBatch('heal_sub2', [runHeal.dataset.runHeal]).catch((err) => toast(err.message)); return; }
+
   const runLocal = e.target.closest('[data-run-local]');
   if (runLocal) { startBatch('local', [runLocal.dataset.runLocal]).catch((err) => toast(err.message)); return; }
 
@@ -674,6 +797,9 @@ $('#accountsBody').addEventListener('click', async (e) => {
 
   const runSub2 = e.target.closest('[data-run-sub2]');
   if (runSub2) { startBatch('sub2', [runSub2.dataset.runSub2]).catch((err) => toast(err.message)); return; }
+
+  const sub2Test = e.target.closest('[data-sub2-test]');
+  if (sub2Test) { testAccountSub2(sub2Test.dataset.sub2Test); return; }
 
   const viewTok = e.target.closest('[data-view-token]');
   if (viewTok) {
@@ -724,11 +850,14 @@ function openRowMenu(acc, anchorEl) {
   if (activeRowMenuId === acc.id && !menu.hidden) { closeRowMenu(); return; }
   activeRowMenuId = acc.id;
   const isRunning = ['running', 'queued', 'retry_wait'].includes(acc.status);
+  const hasMat = Boolean(acc.has_material);
   menu.innerHTML = `
-    <button class="row-menu-item" data-menu-act="copy3part"><span>📋 复制 账密2FA</span><small>不计次数</small></button>
-    <button class="row-menu-item" data-menu-act="local" ${isRunning ? 'disabled' : ''}><span>🔑 拿本地 OAuth</span></button>
-    <button class="row-menu-item" data-menu-act="sub2" ${isRunning ? 'disabled' : ''}><span>🚀 直推 Sub2API</span></button>
-    <button class="row-menu-item" data-menu-act="refresh" ${!acc.has_refresh_token || isRunning ? 'disabled' : ''}><span>⚡ 1s 刷 Token</span></button>
+    <button class="row-menu-item" data-menu-act="copy3part" ${!hasMat ? 'disabled' : ''}><span>📋 复制 账密2FA</span><small>不计次数</small></button>
+    <button class="row-menu-item" data-menu-act="heal" ${!hasMat || isRunning ? 'disabled' : ''}><span>⚡ 重登修复 Sub2</span><small>apply-oauth</small></button>
+    <button class="row-menu-item" data-menu-act="local" ${!hasMat || isRunning ? 'disabled' : ''}><span>🔑 仅拿本地 OAuth</span></button>
+    <button class="row-menu-item" data-menu-act="sub2" ${!hasMat || isRunning ? 'disabled' : ''}><span>🚀 新建推入 Sub2</span></button>
+    <button class="row-menu-item" data-menu-act="refresh" ${!acc.has_refresh_token || isRunning ? 'disabled' : ''}><span>♻️ 1s 刷 Token</span></button>
+    <button class="row-menu-item" data-menu-act="sub2_test" ${!acc.sub2_account_id || isRunning ? 'disabled' : ''}><span>🩺 Sub2 官方测活</span></button>
     <div class="row-menu-sep"></div>
     <button class="row-menu-item" data-menu-act="note"><span>📝 ${acc.note ? '修改出货备注' : '添加出货备注'}</span></button>
     <button class="row-menu-item" data-menu-act="toggle_export"><span>${acc.export_count > 0 ? '↩️ 标为未导出' : '✅ 标为已导出 (+1)'}</span></button>
@@ -755,12 +884,16 @@ $('#rowActionMenu')?.addEventListener('click', async (e) => {
   try {
     if (act === 'copy3part') {
       await copyAccount3Part(id);
+    } else if (act === 'heal') {
+      await startBatch('heal_sub2', [id]);
     } else if (act === 'local') {
       await startBatch('local', [id]);
     } else if (act === 'sub2') {
       await startBatch('sub2', [id]);
     } else if (act === 'refresh') {
       await startBatch('refresh', [id]);
+    } else if (act === 'sub2_test') {
+      await testAccountSub2(id);
     } else if (act === 'note') {
       const next = prompt('请输入出货/客户备注（留空清除）：', acc?.note || '');
       if (next === null) return;
@@ -988,6 +1121,9 @@ async function loadSettings() {
   $('#cfgSub2Conc').value = settings.sub2_concurrency || 3;
   $('#cfgSub2Priority').value = settings.sub2_priority ?? 50;
   $('#cfgSub2ProxyKey').value = settings.sub2_proxy_key || '';
+  if ($('#cfgVerifyAfterHeal')) $('#cfgVerifyAfterHeal').checked = settings.sub2_verify_after_heal !== false;
+  if ($('#cfgAutoPatrol')) $('#cfgAutoPatrol').checked = Boolean(settings.sub2_auto_patrol);
+  if ($('#cfgPatrolInterval')) $('#cfgPatrolInterval').value = settings.sub2_patrol_interval || 300;
 
   $('#cfgLocale').value = settings.browser_locale || '';
   $('#cfgUA').value = settings.fingerprint_ua || '';
@@ -1025,6 +1161,9 @@ async function saveAllSettings() {
     sub2_concurrency: Number($('#cfgSub2Conc').value) || 3,
     sub2_priority: Number($('#cfgSub2Priority').value ?? 50),
     sub2_proxy_key: $('#cfgSub2ProxyKey').value.trim(),
+    sub2_verify_after_heal: Boolean($('#cfgVerifyAfterHeal')?.checked ?? true),
+    sub2_auto_patrol: Boolean($('#cfgAutoPatrol')?.checked ?? false),
+    sub2_patrol_interval: Number($('#cfgPatrolInterval')?.value) || 300,
     browser_locale: $('#cfgLocale').value,
     fingerprint_ua: $('#cfgUA').value,
     sentinel_sv: $('#cfgSentinelSv').value,
@@ -1111,7 +1250,7 @@ $('#btnStopChain').addEventListener('click', async () => {
 
 function initApiDocs() {
   const base = window.location.origin;
-  $('#apiCurl1').textContent = `curl -X POST ${base}/api/v1/oauth \\\n  -H "Content-Type: application/json" \\\n  -d '{"mode":"local","line":"alice@example.com----YourPassword----JBSWY3DPEHPK3PXP"}'`;
+  $('#apiCurl1').textContent = `curl -X POST ${base}/api/v1/oauth \\\n  -H "Content-Type: application/json" \\\n  -d '{"mode":"heal_sub2","line":"alice@example.com----YourPassword----JBSWY3DPEHPK3PXP"}'`;
   $('#apiCurl2').textContent = `curl -X POST ${base}/api/v1/refresh \\\n  -H "Content-Type: application/json" \\\n  -d '{"email":"alice@example.com"}'`;
   $('#apiCurl3').textContent = `curl ${base}/api/v1/token/alice@example.com`;
 }

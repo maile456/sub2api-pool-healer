@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Codex OAuth Porter · 纯协议 OAuth · Sub2API 推送台</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261211_2">
+  <title>Codex OAuth Porter · Sub2API 号池自愈 · 纯协议 OAuth</title>
+  <link rel="stylesheet" href="/static/app.css?v=20261211_3">
 </head>
 <body>
   <header class="topbar">
@@ -12,7 +12,7 @@
       <div class="brand-logo">O</div>
       <div class="brand-text">
         <strong>Codex OAuth Porter</strong>
-        <span class="brand-sub">纯协议重登 → 拿本地 OAuth (refresh_token) / 直推 Sub2API 入池</span>
+        <span class="brand-sub">Sub2API 号池同步 · 401/异常 2FA 自动重登回写 · 本地 OAuth</span>
       </div>
     </div>
     <nav class="tabs" role="tablist">
@@ -20,6 +20,7 @@
       <button class="tab" data-tab="settings">Sub2API 与代理配置</button>
     </nav>
     <div class="topbar-right">
+      <button id="patrolBadge" class="pill muted pill-btn" type="button" title="点击一键开启/关闭后台自动巡检（仅重登 401/失效账号，跳过 429 限流）"><span class="dot"></span>巡检: 关</button>
       <span id="sub2Badge" class="pill muted"><span class="dot"></span>Sub2API 未配置</span>
       <span id="protocolBadge" class="pill"><span class="dot"></span>检测协议栈...</span>
       <span id="sseBadge" class="pill"><span class="dot"></span>连接中</span>
@@ -36,56 +37,53 @@
         <div class="stage-flow">
           <button class="stage-card active" data-filter="all">
             <div class="stage-card-top">
-              <span class="stage-num">全部库存</span>
+              <span class="stage-num">全部号池</span>
               <strong id="cntAll" class="stage-count">0</strong>
             </div>
-            <div class="stage-sub">含已有 OAuth <b id="cntOAuthSub">0</b></div>
+            <div class="stage-sub">配齐 2FA <b id="cntWithMat">0</b> · Sub2 <b id="cntSub2Sub">0</b></div>
           </button>
 
-          <button class="stage-card" data-filter="pending_oauth">
+          <button class="stage-card" data-filter="sub2_needs_relogin">
             <div class="stage-card-top">
-              <span class="stage-num">待授权</span>
-              <strong id="cntPendingOAuth" class="stage-count" style="color:#fcd34d">0</strong>
-            </div>
-            <div class="stage-sub">尚未拿 OAuth 或推 Sub2</div>
-          </button>
-
-          <button class="stage-card" data-filter="has_oauth">
-            <div class="stage-card-top">
-              <span class="stage-num">已有 OAuth</span>
+              <span class="stage-num">401 / 待重登</span>
               <div class="stage-count-group">
-                <strong id="cntHasOAuth" class="stage-count good">0</strong>
-                <span id="cntOAuthUnexpBadge" class="mini-badge unexported-pill">未导 0</span>
+                <strong id="cntNeedsRelogin" class="stage-count danger">0</strong>
+                <span id="cntHealableBadge" class="mini-badge unexported-pill">可自愈 0</span>
               </div>
+            </div>
+            <div class="stage-sub">Token 失效 · 一键 2FA 重登回写</div>
+          </button>
+
+          <button class="stage-card" data-filter="sub2_healthy">
+            <div class="stage-card-top">
+              <span class="stage-num">Sub2 健康池</span>
+              <strong id="cntSub2Healthy" class="stage-count good">0</strong>
             </div>
             <div class="stage-sub">Plus <b id="cntPlusSub">0</b> · Free <b id="cntFreeSub">0</b></div>
           </button>
 
-          <button class="stage-card" data-filter="sub2_pushed">
+          <button class="stage-card" data-filter="missing_material">
             <div class="stage-card-top">
-              <span class="stage-num">已推 Sub2API</span>
-              <div class="stage-count-group">
-                <strong id="cntSub2Pushed" class="stage-count purple">0</strong>
-                <span id="cntSub2UnexpBadge" class="mini-badge unexported-pill">未导 0</span>
-              </div>
+              <span class="stage-num">缺 2FA 底料</span>
+              <strong id="cntMissingMat" class="stage-count amber">0</strong>
             </div>
-            <div class="stage-sub">已直推后端入池</div>
+            <div class="stage-sub">Sub2 在池 · 本地缺账密 2FA</div>
           </button>
 
-          <button class="stage-card" data-filter="unexported">
+          <button class="stage-card" data-filter="local_unpushed">
             <div class="stage-card-top">
-              <span class="stage-num">未导出库</span>
-              <strong id="cntUnexported" class="stage-count" style="color:#93c5fd">0</strong>
+              <span class="stage-num">本地待入池</span>
+              <strong id="cntLocalUnpushed" class="stage-count purple">0</strong>
             </div>
-            <div class="stage-sub">含 OAuth 未导 <b id="cntOAuthUnexpSub">0</b></div>
+            <div class="stage-sub">已有本地 2FA · 尚未推入 Sub2</div>
           </button>
         </div>
 
         <div class="stage-side-pills">
-          <button class="pill filter stage-side-btn" data-filter="plus">Plus 账号 <b id="cntPlus">0</b></button>
-          <button class="pill filter stage-side-btn" data-filter="free">Free 账号 <b id="cntFree">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="sub2_rate_limited" id="pillRateLimited" title="Sub2 临时 429 限流账号（不建议重登）">429 限流 <b id="cntRateLimited">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="has_oauth">已有 OAuth <b id="cntHasOAuth">0</b></button>
           <button class="pill filter stage-side-btn" data-filter="phone_required" id="pillPhoneReq" title="首次 Codex OAuth 触发 add_phone 需要手机接码的账号">需手机验证 <b id="cntPhoneReq">0</b></button>
-          <button class="pill filter stage-side-btn" data-filter="failed" id="pillFailed">异常 <b id="cntFailed">0</b></button>
+          <button class="pill filter stage-side-btn" data-filter="failed" id="pillFailed">执行异常 <b id="cntFailed">0</b></button>
         </div>
       </div>
 
@@ -95,12 +93,15 @@
           <div class="action-bar-left">
             <div class="stage-controls">
               <div class="stage-subrow">
-                <button id="btnOpenImportModal" class="btn">+ 导入账号</button>
-                <button id="btnRunLocal" class="btn primary" title="纯协议登录 Codex OAuth + PKCE 换回完整 refresh_token / access_token / id_token">🔑 拿本地 OAuth</button>
-                <button id="btnRunSub2" class="btn amber" title="通过 Sub2API generate-auth-url 协议登录后直接提交 create-from-oauth 入池">🚀 直推 Sub2API</button>
+                <button id="btnOpenImportModal" class="btn">+ 导入账密2FA</button>
+                <button id="btnSyncSub2" class="btn cyan" title="从 Sub2API 拉取全量 OpenAI OAuth 账号并自动按邮箱匹配本地 2FA">🔄 同步号池</button>
+                <button id="btnRunHeal" class="btn primary" title="对已在 Sub2API 且有本地 2FA 的 401/失效账号重登并原地覆写凭证 + 测活">⚡ 重登修复 Sub2</button>
+                <button id="btnRunSub2" class="btn amber" title="对未入池的本地账号通过 Sub2API generate-auth-url 协议登录后新建入池">🚀 新建入池</button>
+                <button id="btnRunLocal" class="btn" title="纯协议登录 Codex OAuth + PKCE 换回完整 refresh_token / access_token / id_token">🔑 仅拿 OAuth</button>
                 <button id="btnRunRefresh" class="btn good sm" title="使用已保存 refresh_token 1 秒极速刷新 access_token 与套餐">1s 刷 Token</button>
-                <label class="inline-check" title="未勾选账号时，跳过已完成目标动作的账号">
-                  <input type="checkbox" id="chkOnlyUnfinished" checked> 仅跑未完成
+                <button id="btnPatrolNow" class="btn sm ghost" title="立即执行一次巡检：拉取号池并把所有 401/失效且有 2FA 的账号送入自愈队列">🛡️ 立即巡检</button>
+                <label class="inline-check" title="未勾选账号时，按当前标签跳过无需重登或已健康的账号">
+                  <input type="checkbox" id="chkOnlyUnfinished" checked> 仅跑待修
                 </label>
                 <label class="bar-conc" title="并发线程数">
                   <span>并发</span>
@@ -148,6 +149,8 @@
             <button id="btnQuickCopyExport" class="btn primary">⚡ 复制 Sub2 JSON (<span id="btnQuickCopyCnt">0</span>)</button>
             <button id="btnOpenExportModal" class="btn sm">自定义导出</button>
             <button id="btnExportCsv" class="btn sm">对账单 CSV</button>
+            <button class="btn xs ghost" data-filter="unexported" title="点击在表格中仅显示未导出账号">未导出 (<b id="cntUnexported">0</b>)</button>
+            <span id="poolSyncHint" class="muted" style="font-size:11.5px;margin-left:auto"></span>
           </div>
         </div>
 
@@ -155,8 +158,9 @@
           <span class="sel-label">已选 <strong id="selCountBadge">0</strong> 个</span>
           <button id="btnSelClear" class="btn xs ghost">清空勾选</button>
           <span class="sel-sep"></span>
-          <button id="btnSelLocal" class="btn sm primary">拿本地 OAuth</button>
-          <button id="btnSelSub2" class="btn sm amber">直推 Sub2API</button>
+          <button id="btnSelHeal" class="btn sm primary">重登修复 Sub2</button>
+          <button id="btnSelSub2" class="btn sm amber">新建入池</button>
+          <button id="btnSelLocal" class="btn sm">仅拿 OAuth</button>
           <button id="btnSelRefresh" class="btn sm good">1s 刷 Token</button>
           <span class="sel-sep"></span>
           <button id="btnSelMarkExp" class="btn sm">标为已导出</button>
@@ -236,9 +240,20 @@
           <label>代理键 proxy_key（选填）
             <input id="cfgSub2ProxyKey" placeholder="留空不绑定 Sub2API 代理键">
           </label>
+          <label>后台自动巡检间隔（秒）
+            <input id="cfgPatrolInterval" type="number" min="30" max="3600" value="300">
+          </label>
+        </div>
+        <div class="row-actions" style="margin-top:12px;flex-wrap:wrap;gap:14px">
+          <label class="inline-check" title="调用 apply-oauth-credentials 覆写凭证后，自动触发 Sub2 官方 Test 接口验活">
+            <input type="checkbox" id="cfgVerifyAfterHeal" checked> 重登修复后自动调用 Sub2 Test 验活
+          </label>
+          <label class="inline-check" title="开启后每间隔设定秒数自动拉取 Sub2 号池并将 401/失效且有本地 2FA 的账号加入自愈队列（429 限流不重登）">
+            <input type="checkbox" id="cfgAutoPatrol"> 启用后台定时自动巡检（401 自愈）
+          </label>
         </div>
         <div class="row-actions" style="margin-top:14px">
-          <button id="btnTestSub2" class="btn good">测试 Sub2API 连通</button>
+          <button id="btnTestSub2" class="btn good">测试 Sub2API 与号池连通</button>
           <button id="btnSaveSettingsSub2" class="btn primary">保存配置</button>
           <span id="sub2TestHint" class="muted"></span>
         </div>
@@ -368,13 +383,14 @@
         <label class="inline-check" title="选择点「导入并立即执行」后执行的模式">
           <span>执行方式：</span>
           <select id="selImportMode" style="width:auto;padding:4px 10px">
-            <option value="local">拿本地 OAuth（抓 refresh_token + access_token）</option>
-            <option value="sub2">直推 Sub2API（直接创建账号入池）</option>
+            <option value="heal_sub2">重登并原地修复 Sub2API（匹配同邮箱账号）</option>
+            <option value="sub2">新建推入 Sub2API 入池</option>
+            <option value="local">仅拿本地 OAuth（refresh_token + access_token）</option>
           </select>
         </label>
       </div>
       <div class="row-actions" style="margin-top:12px">
-        <button id="btnImportAndRun" class="btn primary" disabled>导入并拿本地 OAuth</button>
+        <button id="btnImportAndRun" class="btn primary" disabled>导入并重登修复 Sub2</button>
         <button id="btnImport" class="btn" disabled>仅导入</button>
         <button id="btnClearImport" class="btn ghost sm" hidden>清空</button>
         <span id="importHint" class="muted"></span>
@@ -492,6 +508,6 @@
 
   <div id="rowActionMenu" class="row-menu" hidden></div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=20261211_2"></script>
+  <script src="/static/app.js?v=20261211_3"></script>
 </body>
 </html>

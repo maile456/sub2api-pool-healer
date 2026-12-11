@@ -196,9 +196,11 @@ def test_sub2api_direct_push_and_rest_api(tmp_path: Path):
         def __init__(self):
             self.cb_calls = 0
 
-        def request(self, method, url, headers=None, data=None, timeout=20):
+        def request(self, method, url, headers=None, params=None, data=None, timeout=20, **kwargs):
             body = json.loads(data) if data else None
             posted_requests.append((method, url, body))
+            if method == "GET" and "/api/v1/admin/accounts" in url:
+                return _FakeResp(200, {"code": 0, "data": {"items": [], "total": 0}})
             if url.endswith("/generate-auth-url"):
                 return _FakeResp(
                     200,
@@ -289,3 +291,216 @@ def test_proxy_chain_and_router_cooldowns(tmp_path: Path):
     snap = {item["proxy"]: item for item in router.snapshot(["http://p1", "http://p2"])}
     assert snap["http://p1"]["cooldown_remaining"] == 120
     assert snap["http://p2"]["healthy"] is True
+
+
+def test_pool_sync_heal_apply_credentials_and_auto_patrol(tmp_path: Path):
+    sub2_calls: list[tuple[str, str, dict | None]] = []
+
+    class _FakePoolResp:
+        def __init__(self, status_code: int, payload=None, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text or (json.dumps(payload) if payload is not None else "")
+
+        def json(self):
+            return self._payload
+
+    remote_pool = [
+        {
+            "id": 101,
+            "name": "heal@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "error",
+            "schedulable": False,
+            "error_message": "401 invalid_grant: token revoked",
+            "credentials": {"email": "heal@example.com", "chatgpt_account_id": "org_101"},
+            "extra": {"plan_type": "plus"},
+        },
+        {
+            "id": 102,
+            "name": "rl@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "error",
+            "schedulable": False,
+            "rate_limit_reset_at": "2099-01-01T00:00:00Z",
+            "error_message": "429 Too Many Requests",
+            "credentials": {"email": "rl@example.com"},
+        },
+        {
+            "id": 103,
+            "name": "nomat@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "error",
+            "schedulable": True,
+            "error_message": "token_expired",
+            "credentials": {"email": "nomat@example.com"},
+        },
+        {
+            "id": 104,
+            "name": "ok@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "status": "active",
+            "schedulable": True,
+            "error_message": "",
+            "credentials": {"email": "ok@example.com"},
+        },
+    ]
+
+    class _FakePoolHttp:
+        def request(self, method, url, headers=None, params=None, data=None, timeout=20, **kwargs):
+            body = json.loads(data) if data else None
+            sub2_calls.append((method, url, body))
+            if method == "GET" and "/api/v1/admin/accounts" in url:
+                return _FakePoolResp(200, {"code": 0, "data": {"items": remote_pool, "total": len(remote_pool), "page": 1, "pages": 1}})
+            if method == "POST" and url.endswith("/api/v1/admin/accounts/101/apply-oauth-credentials"):
+                remote_pool[0]["status"] = "active"
+                remote_pool[0]["error_message"] = ""
+                return _FakePoolResp(200, {"code": 0, "data": {"id": 101, "status": "active", "credentials_applied": True}})
+            if method == "POST" and url.endswith("/api/v1/admin/accounts/101/schedulable"):
+                remote_pool[0]["schedulable"] = bool(body and body.get("schedulable"))
+                return _FakePoolResp(200, {"code": 0, "data": {"id": 101, "schedulable": remote_pool[0]["schedulable"]}})
+            if method == "POST" and "/test" in url:
+                sse_body = 'data: {"type":"test_start","message":"Starting"}\n\ndata: {"type":"test_complete","success":true}\n\n'
+                return _FakePoolResp(200, None, text=sse_body)
+            return _FakePoolResp(404, {"error": f"unexpected {method} {url}"})
+
+        def close(self):
+            pass
+
+    def fake_fetch(*, email, password, totp_secret, proxy="", **kwargs):
+        assert password == "pw1"
+        assert totp_secret == "JBSWY3DPEHPK3PXP"
+        return CodexOAuthResult(
+            email=email,
+            access_token="at_healed_101",
+            refresh_token="rt_healed_101",
+            id_token=_make_fake_jwt(
+                {
+                    "email": email,
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": "org_101",
+                        "chatgpt_plan_type": "plus",
+                    },
+                }
+            ),
+            account_id="org_101",
+            plan_type="plus",
+            expires_at="2099-03-01T00:00:00Z",
+            last_refresh="2026-12-11T05:00:00Z",
+        )
+
+    app, _settings, db = _make_app(
+        tmp_path,
+        env_text="SUB2API_API_BASE=https://sub2.test\nSUB2API_API_KEY=key_pool\n",
+        oauth_fetcher=fake_fetch,
+        sub2_client_factory=lambda cfg: Sub2ApiClient(
+            Sub2ApiConfig(**{**cfg.__dict__, "retry_delay": 0.05}),
+            http_client=_FakePoolHttp(),
+        ),
+    )
+    client = app.test_client()
+
+    # Import material for 101 (401) and 102 (429), leaving 103 & 104 without material
+    imp = client.post(
+        "/api/accounts/import",
+        json={"text": "heal@example.com----pw1----JBSWY3DPEHPK3PXP\nrl@example.com----pw1----JBSWY3DPEHPK3PXP\n"},
+    ).get_json()
+    assert imp["inserted"] == 2
+
+    sync_res = client.post("/api/sub2api/sync", json={"create_missing_shells": True}).get_json()
+    assert sync_res["ok"] is True
+    assert sync_res["remote_total"] == 4
+    assert sync_res["matched"] == 2
+    assert sync_res["created_shells"] == 2
+    assert sync_res["counts"]["sub2_needs_relogin"] == 2
+    assert sync_res["counts"]["sub2_healable"] == 1
+    assert sync_res["counts"]["sub2_rate_limited"] == 1
+    assert sync_res["counts"]["missing_material"] == 2
+    assert sync_res["counts"]["sub2_healthy"] == 1
+
+    # Patrol run_now must queue ONLY heal@example.com (101), skipping 429 (102) and missing-material (103)
+    patrol_res = client.post("/api/sub2api/patrol", json={"run_now": True}).get_json()
+    assert patrol_res["ok"] is True
+    assert patrol_res["auto_queued"] == 1
+
+    for _ in range(100):
+        ov = client.get("/api/overview").get_json()
+        if not ov["batch"]["active"]:
+            break
+        time.sleep(0.05)
+
+    assert ov["counts"]["sub2_healable"] == 0
+    assert ov["counts"]["sub2_healthy"] == 2
+
+    healed_row = client.get("/api/accounts?q=heal@example.com").get_json()["accounts"][0]
+    assert healed_row["sub2_health"] == "healthy"
+    assert healed_row["sub2_schedulable"] is True
+    assert healed_row["sub2_last_healed_at"]
+    assert healed_row["has_material"] is True
+
+    # Material password & 2FA preserved intact
+    mat = client.get(f"/api/accounts/{healed_row['id']}/material").get_json()
+    assert mat["password"] == "pw1"
+    assert mat["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+    assert any(
+        u.endswith("/accounts/101/apply-oauth-credentials")
+        and b.get("type") == "oauth"
+        and b.get("credentials", {}).get("access_token") == "at_healed_101"
+        for _m, u, b in sub2_calls
+        if b
+    )
+    assert any(u.endswith("/accounts/101/schedulable") and b == {"schedulable": True} for _m, u, b in sub2_calls if b is not None)
+    assert any(u.endswith("/accounts/101/test") for _m, u, _b in sub2_calls)
+
+    # Single-account SSE probe endpoint works
+    test_res = client.post(f"/api/accounts/{healed_row['id']}/sub2-test", json={}).get_json()
+    assert test_res["ok"] is True
+
+
+def test_legacy_sqlite_schema_migration(tmp_path: Path):
+    import sqlite3
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password TEXT NOT NULL DEFAULT '',
+            totp_secret TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            stage TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            error_code TEXT NOT NULL DEFAULT '',
+            access_token TEXT NOT NULL DEFAULT '',
+            refresh_token TEXT NOT NULL DEFAULT '',
+            id_token TEXT NOT NULL DEFAULT '',
+            token_json TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT '',
+            last_refresh TEXT NOT NULL DEFAULT '',
+            plan_type TEXT NOT NULL DEFAULT '',
+            chatgpt_account_id TEXT NOT NULL DEFAULT '',
+            sub2_pushed_at TEXT NOT NULL DEFAULT '',
+            sub2_account_id TEXT NOT NULL DEFAULT '',
+            sub2_message TEXT NOT NULL DEFAULT '',
+            raw_material TEXT NOT NULL DEFAULT '',
+            extra_url TEXT NOT NULL DEFAULT '',
+            exported_at TEXT NOT NULL DEFAULT '',
+            export_count INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.close()
+
+    migrated = AccountDB(legacy_db)
+    counts = migrated.counts()
+    assert counts["total"] == 0

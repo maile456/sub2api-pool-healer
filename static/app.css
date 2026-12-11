@@ -149,6 +149,8 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, m
 }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.1); }
 .btn.good { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.42); color: #86efac; }
+.btn.cyan { background: rgba(6, 182, 212, 0.14); border-color: rgba(34, 211, 238, 0.42); color: #67e8f9; }
+.btn.cyan:hover:not(:disabled) { background: rgba(6, 182, 212, 0.24); }
 .btn.amber { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
 .btn.amber:hover:not(:disabled) { background: rgba(245, 158, 11, 0.22); }
 .btn.danger { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.42); color: #fca5a5; }
@@ -164,6 +166,8 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, m
   white-space: nowrap;
 }
 .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.pill-btn { cursor: pointer; font-family: inherit; transition: all 0.15s ease; }
+.pill-btn:hover { filter: brightness(1.12); border-color: var(--border-strong); }
 .pill.good { border-color: rgba(34, 197, 94, 0.35); color: #86efac; background: rgba(34, 197, 94, 0.12); }
 .pill.good .dot { background: var(--good); box-shadow: 0 0 8px var(--good); }
 .pill.warn { border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
@@ -356,6 +360,8 @@ td { vertical-align: middle; }
 .stage-count { font-size: 24px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; color: #93c5fd; }
 .stage-count.good { color: #4ade80; }
 .stage-count.purple { color: #d8b4fe; }
+.stage-count.amber { color: #fbbf24; }
+.stage-count.danger { color: #f87171; }
 .stage-count-group { display: flex; align-items: center; gap: 6px; }
 .unexported-pill {
   background: rgba(245, 158, 11, 0.18); color: #fcd34d; border-color: rgba(245, 158, 11, 0.4);

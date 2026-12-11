@@ -1,4 +1,4 @@
-"""SQLite (WAL) store for accounts, Codex OAuth tokens, Sub2API push state, exports, and logs."""
+"""SQLite (WAL) store for accounts, Sub2API pool health sync, OAuth tokens, exports, and logs."""
 from __future__ import annotations
 
 import hashlib
@@ -66,10 +66,11 @@ def parse_account_line(raw: str) -> tuple[str, str, str] | None:
 
 
 class AccountDB:
-    """Thread-safe WAL-mode SQLite store for Codex OAuth Porter."""
+    """Thread-safe WAL-mode SQLite store for Sub2API Pool & Codex OAuth Porter."""
 
+    _SQL_HAS_MATERIAL = "(password != '' AND totp_secret != '')"
     _SQL_HAS_OAUTH = "(access_token != '' OR refresh_token != '')"
-    _SQL_HAS_SUB2 = "sub2_pushed_at != ''"
+    _SQL_HAS_SUB2 = "sub2_account_id != ''"
     _SQL_IS_PLUS = "LOWER(plan_type) LIKE '%plus%'"
     _SQL_IS_FREE = "(LOWER(TRIM(plan_type)) = 'free' OR (TRIM(plan_type) = '' AND (access_token != '' OR refresh_token != '')))"
     _SQL_IS_UNEXPORTED = "COALESCE(export_count, 0) = 0"
@@ -138,9 +139,9 @@ class AccountDB:
             cur = conn.execute(
                 """
                 UPDATE accounts
-                   SET status = CASE WHEN (access_token != '' OR sub2_pushed_at != '') THEN 'success' ELSE 'failed' END,
-                       stage = CASE WHEN (access_token != '' OR sub2_pushed_at != '') THEN '已完成' ELSE '服务已重启' END,
-                       message = CASE WHEN (access_token != '' OR sub2_pushed_at != '') THEN message ELSE '服务重启中断了上一次任务' END,
+                   SET status = CASE WHEN (access_token != '' OR sub2_last_healed_at != '') THEN 'success' ELSE 'failed' END,
+                       stage = CASE WHEN (access_token != '' OR sub2_last_healed_at != '') THEN '已完成' ELSE '服务已重启' END,
+                       message = CASE WHEN (access_token != '' OR sub2_last_healed_at != '') THEN message ELSE '服务重启中断了上一次任务' END,
                        updated_at = ?
                  WHERE status IN ('queued', 'running', 'retry_wait')
                 """,
@@ -179,8 +180,8 @@ class AccountDB:
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE,
-                password TEXT NOT NULL,
-                totp_secret TEXT NOT NULL,
+                password TEXT NOT NULL DEFAULT '',
+                totp_secret TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 stage TEXT NOT NULL DEFAULT '',
                 message TEXT NOT NULL DEFAULT '',
@@ -196,6 +197,12 @@ class AccountDB:
                 sub2_pushed_at TEXT NOT NULL DEFAULT '',
                 sub2_account_id TEXT NOT NULL DEFAULT '',
                 sub2_message TEXT NOT NULL DEFAULT '',
+                sub2_status TEXT NOT NULL DEFAULT '',
+                sub2_health TEXT NOT NULL DEFAULT '',
+                sub2_schedulable INTEGER NOT NULL DEFAULT 1,
+                sub2_error TEXT NOT NULL DEFAULT '',
+                sub2_synced_at TEXT NOT NULL DEFAULT '',
+                sub2_last_healed_at TEXT NOT NULL DEFAULT '',
                 raw_material TEXT NOT NULL DEFAULT '',
                 extra_url TEXT NOT NULL DEFAULT '',
                 exported_at TEXT NOT NULL DEFAULT '',
@@ -217,6 +224,23 @@ class AccountDB:
             CREATE INDEX IF NOT EXISTS idx_logs_account ON account_logs(account_id, id DESC);
             """
         )
+        existing_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        migrations = {
+            "sub2_status": "TEXT NOT NULL DEFAULT ''",
+            "sub2_health": "TEXT NOT NULL DEFAULT ''",
+            "sub2_schedulable": "INTEGER NOT NULL DEFAULT 1",
+            "sub2_error": "TEXT NOT NULL DEFAULT ''",
+            "sub2_synced_at": "TEXT NOT NULL DEFAULT ''",
+            "sub2_last_healed_at": "TEXT NOT NULL DEFAULT ''",
+        }
+        for col, ddl in migrations.items():
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_sub2_health ON accounts(sub2_health)")
+        conn.commit()
 
     def import_text(self, text: str) -> dict[str, Any]:
         parsed: list[tuple[str, str, str, str, str]] = []
@@ -317,10 +341,146 @@ class AccountDB:
         self._bump()
         return self.get_account(aid, include_secrets=True)  # type: ignore[return-value]
 
+    def sync_sub2_pool(
+        self,
+        remote_accounts: list[dict[str, Any]],
+        *,
+        create_missing_shells: bool = True,
+    ) -> dict[str, int]:
+        """Match and persist Sub2API pool states into local accounts table."""
+        conn = self._connect()
+        now = utc_now()
+        matched = 0
+        created_shells = 0
+        needs_relogin = 0
+        missing_material = 0
+        seen_sub2_ids: list[str] = []
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for item in remote_accounts:
+                sid = str(item.get("sub2_account_id") or "").strip()
+                if not sid:
+                    continue
+                seen_sub2_ids.append(sid)
+                rem_email = str(item.get("email") or "").strip().lower()
+                rem_name = str(item.get("name") or "").strip()
+                rem_org = str(item.get("chatgpt_account_id") or "").strip()
+                rem_plan = str(item.get("plan_type") or "").strip().lower()
+                rem_status = str(item.get("sub2_status") or "active").strip().lower()
+                rem_health = str(item.get("sub2_health") or "healthy").strip().lower()
+                rem_sched = 1 if item.get("sub2_schedulable", True) else 0
+                rem_err = str(item.get("sub2_error") or "")[:480]
+
+                if rem_health == "needs_relogin":
+                    needs_relogin += 1
+
+                row = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE sub2_account_id = ?", (sid,)).fetchone()
+                if row is None and rem_email:
+                    row = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE LOWER(email) = ?", (rem_email,)).fetchone()
+                if row is None and rem_org:
+                    cands = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE chatgpt_account_id = ?", (rem_org,)).fetchall()
+                    if len(cands) == 1:
+                        row = cands[0]
+
+                if row is not None:
+                    matched += 1
+                    has_mat = bool(row["password"] and row["totp_secret"])
+                    if not has_mat:
+                        missing_material += 1
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                           SET sub2_account_id = ?,
+                               sub2_pushed_at = CASE WHEN sub2_pushed_at = '' THEN ? ELSE sub2_pushed_at END,
+                               sub2_status = ?,
+                               sub2_health = ?,
+                               sub2_schedulable = ?,
+                               sub2_error = ?,
+                               sub2_synced_at = ?,
+                               plan_type = CASE WHEN plan_type = '' AND ? != '' THEN ? ELSE plan_type END,
+                               chatgpt_account_id = CASE WHEN chatgpt_account_id = '' AND ? != '' THEN ? ELSE chatgpt_account_id END,
+                               updated_at = ?
+                         WHERE id = ?
+                        """,
+                        (sid, now, rem_status, rem_health, rem_sched, rem_err, now, rem_plan, rem_plan, rem_org, rem_org, now, row["id"]),
+                    )
+                elif create_missing_shells:
+                    shell_email = rem_email or f"sub2_{sid}@remote.local"
+                    aid = account_id_for_email(shell_email)
+                    existing_shell = conn.execute("SELECT id, password, totp_secret FROM accounts WHERE id = ?", (aid,)).fetchone()
+                    if existing_shell:
+                        matched += 1
+                        if not (existing_shell["password"] and existing_shell["totp_secret"]):
+                            missing_material += 1
+                        conn.execute(
+                            """
+                            UPDATE accounts
+                               SET sub2_account_id = ?, sub2_pushed_at = ?, sub2_status = ?, sub2_health = ?,
+                                   sub2_schedulable = ?, sub2_error = ?, sub2_synced_at = ?, updated_at = ?
+                             WHERE id = ?
+                            """,
+                            (sid, now, rem_status, rem_health, rem_sched, rem_err, now, now, aid),
+                        )
+                    else:
+                        created_shells += 1
+                        missing_material += 1
+                        conn.execute(
+                            """
+                            INSERT INTO accounts (
+                                id, email, password, totp_secret, status, stage, message,
+                                plan_type, chatgpt_account_id, sub2_pushed_at, sub2_account_id,
+                                sub2_status, sub2_health, sub2_schedulable, sub2_error, sub2_synced_at,
+                                note, created_at, updated_at
+                            ) VALUES (?, ?, '', '', 'pending', '仅Sub2记录', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                aid,
+                                shell_email,
+                                rem_err or (f"来自 Sub2API #{sid}" + (f" ({rem_name})" if rem_name and rem_name != shell_email else "")),
+                                rem_plan,
+                                rem_org,
+                                now,
+                                sid,
+                                rem_status,
+                                rem_health,
+                                rem_sched,
+                                rem_err,
+                                now,
+                                f"Sub2#{sid}" if not rem_email else "",
+                                now,
+                                now,
+                            ),
+                        )
+
+            if seen_sub2_ids:
+                placeholders = ",".join("?" for _ in seen_sub2_ids)
+                conn.execute(
+                    f"""
+                    UPDATE accounts
+                       SET sub2_status = '', sub2_health = '', sub2_error = '', sub2_synced_at = ?
+                     WHERE sub2_account_id != '' AND sub2_account_id NOT IN ({placeholders})
+                    """,
+                    [now, *seen_sub2_ids],
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self._bump()
+        return {
+            "remote_total": len(seen_sub2_ids),
+            "matched": matched,
+            "created_shells": created_shells,
+            "needs_relogin": needs_relogin,
+            "missing_material": missing_material,
+        }
+
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, *, include_secrets: bool = False) -> dict[str, Any]:
         d = dict(row)
         has_oauth = bool(d.get("access_token") or d.get("refresh_token"))
+        has_material = bool(d.get("password") and d.get("totp_secret"))
         public: dict[str, Any] = {
             "id": d["id"],
             "email": d["email"],
@@ -328,9 +488,10 @@ class AccountDB:
             "stage": d["stage"],
             "message": d["message"],
             "error_code": str(d.get("error_code") or ""),
+            "has_material": has_material,
             "has_oauth": has_oauth,
             "has_refresh_token": bool(d.get("refresh_token")),
-            "has_sub2": bool(d.get("sub2_pushed_at")),
+            "has_sub2": bool(d.get("sub2_account_id") or d.get("sub2_pushed_at")),
             "expires_at": str(d.get("expires_at") or ""),
             "last_refresh": str(d.get("last_refresh") or ""),
             "plan_type": str(d.get("plan_type") or ""),
@@ -338,6 +499,12 @@ class AccountDB:
             "sub2_pushed_at": str(d.get("sub2_pushed_at") or ""),
             "sub2_account_id": str(d.get("sub2_account_id") or ""),
             "sub2_message": str(d.get("sub2_message") or ""),
+            "sub2_status": str(d.get("sub2_status") or ""),
+            "sub2_health": str(d.get("sub2_health") or ""),
+            "sub2_schedulable": bool(d.get("sub2_schedulable", 1)),
+            "sub2_error": str(d.get("sub2_error") or ""),
+            "sub2_synced_at": str(d.get("sub2_synced_at") or ""),
+            "sub2_last_healed_at": str(d.get("sub2_last_healed_at") or ""),
             "extra_url": str(d.get("extra_url") or ""),
             "exported_at": str(d.get("exported_at") or ""),
             "export_count": int(d.get("export_count") or 0),
@@ -371,6 +538,7 @@ class AccountDB:
         clauses: list[str] = []
         params: list[Any] = []
         flt = str(status_filter or "all").strip().lower()
+        has_mat = self._SQL_HAS_MATERIAL
         has_oauth = self._SQL_HAS_OAUTH
         has_sub2 = self._SQL_HAS_SUB2
         is_plus = self._SQL_IS_PLUS
@@ -378,8 +546,14 @@ class AccountDB:
         is_unexp = self._SQL_IS_UNEXPORTED
 
         filter_clauses = {
-            "pending_oauth": f"(NOT {has_oauth} AND NOT {has_sub2})",
-            "pending": f"(NOT {has_oauth} AND NOT {has_sub2})",
+            "sub2_needs_relogin": "sub2_health = 'needs_relogin'",
+            "sub2_rate_limited": "sub2_health = 'rate_limited'",
+            "sub2_error": "sub2_health IN ('needs_relogin', 'error', 'deactivated')",
+            "sub2_healthy": "sub2_health = 'healthy'",
+            "missing_material": f"{has_sub2} AND NOT {has_mat}",
+            "local_unpushed": f"{has_mat} AND NOT {has_sub2}",
+            "pending_oauth": f"{has_mat} AND NOT {has_oauth} AND NOT {has_sub2}",
+            "pending": f"NOT {has_oauth} AND NOT {has_sub2}",
             "has_oauth": has_oauth,
             "oauth": has_oauth,
             "sub2_pushed": has_sub2,
@@ -403,24 +577,30 @@ class AccountDB:
         q = str(query or "").strip().lower()
         if q:
             clauses.append(
-                "(LOWER(email) LIKE ? OR LOWER(message) LIKE ? OR LOWER(plan_type) LIKE ? OR LOWER(note) LIKE ? OR LOWER(sub2_account_id) LIKE ?)"
+                "(LOWER(email) LIKE ? OR LOWER(message) LIKE ? OR LOWER(sub2_error) LIKE ? OR LOWER(plan_type) LIKE ? OR LOWER(note) LIKE ? OR LOWER(sub2_account_id) LIKE ?)"
             )
             like = f"%{q}%"
-            params.extend([like, like, like, like, like])
+            params.extend([like, like, like, like, like, like])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order_by = (
-            f"CASE WHEN {is_unexp} THEN 0 ELSE 1 END ASC, "
-            f"CASE WHEN {has_oauth} THEN 0 ELSE 1 END ASC, "
-            "updated_at DESC, created_at DESC"
-            if flt in {"has_oauth", "sub2_pushed", "unexported", "plus", "free"}
-            else "updated_at DESC, created_at DESC"
+            "CASE WHEN sub2_health = 'needs_relogin' THEN 0 "
+            "WHEN sub2_health = 'error' THEN 1 "
+            "WHEN sub2_health = 'rate_limited' THEN 2 "
+            "ELSE 3 END ASC, updated_at DESC, created_at DESC"
+            if flt in {"all", "sub2_pushed", "sub2_error", "sub2_needs_relogin"}
+            else (
+                f"CASE WHEN {is_unexp} THEN 0 ELSE 1 END ASC, "
+                f"CASE WHEN {has_oauth} THEN 0 ELSE 1 END ASC, "
+                "updated_at DESC, created_at DESC"
+            )
         )
         rows = conn.execute(f"SELECT * FROM accounts {where} ORDER BY {order_by}", params).fetchall()
         return [self._row_to_dict(r, include_secrets=include_secrets) for r in rows]
 
     def counts(self) -> dict[str, int]:
         conn = self._connect()
+        has_mat = self._SQL_HAS_MATERIAL
         has_oauth = self._SQL_HAS_OAUTH
         has_sub2 = self._SQL_HAS_SUB2
         is_plus = self._SQL_IS_PLUS
@@ -429,11 +609,19 @@ class AccountDB:
         row = conn.execute(
             f"""
             SELECT COUNT(*) AS total,
-                   COALESCE(SUM(CASE WHEN NOT {has_oauth} AND NOT {has_sub2} THEN 1 ELSE 0 END), 0) AS pending_oauth,
+                   COALESCE(SUM(CASE WHEN {has_mat} AND NOT {has_oauth} AND NOT {has_sub2} THEN 1 ELSE 0 END), 0) AS pending_oauth,
+                   COALESCE(SUM(CASE WHEN {has_mat} AND NOT {has_sub2} THEN 1 ELSE 0 END), 0) AS local_unpushed,
                    COALESCE(SUM(CASE WHEN {has_oauth} THEN 1 ELSE 0 END), 0) AS has_oauth,
                    COALESCE(SUM(CASE WHEN {has_oauth} AND {is_unexp} THEN 1 ELSE 0 END), 0) AS unexported_oauth,
                    COALESCE(SUM(CASE WHEN {has_sub2} THEN 1 ELSE 0 END), 0) AS sub2_pushed,
                    COALESCE(SUM(CASE WHEN {has_sub2} AND {is_unexp} THEN 1 ELSE 0 END), 0) AS unexported_sub2,
+                   COALESCE(SUM(CASE WHEN sub2_health = 'healthy' THEN 1 ELSE 0 END), 0) AS sub2_healthy,
+                   COALESCE(SUM(CASE WHEN sub2_health = 'needs_relogin' THEN 1 ELSE 0 END), 0) AS sub2_needs_relogin,
+                   COALESCE(SUM(CASE WHEN sub2_health = 'needs_relogin' AND {has_mat} THEN 1 ELSE 0 END), 0) AS sub2_healable,
+                   COALESCE(SUM(CASE WHEN sub2_health = 'rate_limited' THEN 1 ELSE 0 END), 0) AS sub2_rate_limited,
+                   COALESCE(SUM(CASE WHEN sub2_health IN ('needs_relogin', 'error', 'deactivated') THEN 1 ELSE 0 END), 0) AS sub2_error,
+                   COALESCE(SUM(CASE WHEN {has_sub2} AND NOT {has_mat} THEN 1 ELSE 0 END), 0) AS missing_material,
+                   COALESCE(SUM(CASE WHEN {has_mat} THEN 1 ELSE 0 END), 0) AS with_material,
                    COALESCE(SUM(CASE WHEN {is_unexp} THEN 1 ELSE 0 END), 0) AS unexported,
                    COALESCE(SUM(CASE WHEN {is_plus} THEN 1 ELSE 0 END), 0) AS plus,
                    COALESCE(SUM(CASE WHEN {is_free} THEN 1 ELSE 0 END), 0) AS free,
@@ -444,7 +632,7 @@ class AccountDB:
             """
         ).fetchone()
         if not row:
-            return {k: 0 for k in ("total", "pending_oauth", "has_oauth", "unexported_oauth", "sub2_pushed", "unexported_sub2", "unexported", "plus", "free", "phone_required", "failed", "active")}
+            return {}
         return {k: int(row[k] or 0) for k in row.keys()}
 
     def get_account(self, account_id: str, *, include_secrets: bool = False) -> dict[str, Any] | None:
@@ -484,6 +672,7 @@ class AccountDB:
         res: CodexOAuthResult,
         *,
         message: str = "已获取 Codex OAuth 凭证",
+        mark_status: bool = True,
     ) -> None:
         storage = res.as_storage()
         serialized = json.dumps(storage, ensure_ascii=False)
@@ -494,10 +683,10 @@ class AccountDB:
             conn.execute(
                 """
                 UPDATE accounts
-                   SET status = 'success',
-                       stage = '已完成',
-                       message = ?,
-                       error_code = '',
+                   SET status = CASE WHEN ? THEN 'success' ELSE status END,
+                       stage = CASE WHEN ? THEN '已完成' ELSE stage END,
+                       message = CASE WHEN ? THEN ? ELSE message END,
+                       error_code = CASE WHEN ? THEN '' ELSE error_code END,
                        access_token = ?,
                        refresh_token = CASE WHEN ? != '' THEN ? ELSE refresh_token END,
                        id_token = CASE WHEN ? != '' THEN ? ELSE id_token END,
@@ -510,7 +699,11 @@ class AccountDB:
                  WHERE id = ?
                 """,
                 (
+                    1 if mark_status else 0,
+                    1 if mark_status else 0,
+                    1 if mark_status else 0,
                     message[:500],
+                    1 if mark_status else 0,
                     res.access_token,
                     res.refresh_token,
                     res.refresh_token,
@@ -538,26 +731,50 @@ class AccountDB:
         account_id: str,
         *,
         sub2_account_id: str = "",
-        message: str = "已直推 Sub2API 入池",
+        message: str = "已同步更新至 Sub2API",
+        healed: bool = False,
+        verified_ok: bool | None = None,
     ) -> None:
         now = utc_now()
         conn = self._connect()
         conn.execute("BEGIN IMMEDIATE")
         try:
+            health = "healthy" if verified_ok is not False else "error"
+            sub2_err = "" if verified_ok is not False else message[:480]
             conn.execute(
                 """
                 UPDATE accounts
                    SET status = 'success',
-                       stage = '已推 Sub2API',
+                       stage = CASE WHEN ? THEN '已重登回写 Sub2' ELSE '已推 Sub2API' END,
                        message = ?,
                        error_code = '',
                        sub2_pushed_at = ?,
                        sub2_account_id = CASE WHEN ? != '' THEN ? ELSE sub2_account_id END,
                        sub2_message = ?,
+                       sub2_status = 'active',
+                       sub2_health = ?,
+                       sub2_schedulable = 1,
+                       sub2_error = ?,
+                       sub2_synced_at = ?,
+                       sub2_last_healed_at = CASE WHEN ? THEN ? ELSE sub2_last_healed_at END,
                        updated_at = ?
                  WHERE id = ?
                 """,
-                (message[:500], now, sub2_account_id, sub2_account_id, message[:500], now, str(account_id)),
+                (
+                    1 if healed else 0,
+                    message[:500],
+                    now,
+                    sub2_account_id,
+                    sub2_account_id,
+                    message[:500],
+                    health,
+                    sub2_err,
+                    now,
+                    1 if healed else 0,
+                    now,
+                    now,
+                    str(account_id),
+                ),
             )
             conn.execute("COMMIT")
         except Exception:
