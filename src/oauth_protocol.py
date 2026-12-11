@@ -977,6 +977,12 @@ def obtain_codex_callback(
             code="phone_required",
             retryable=False,
         )
+    if post_mfa_page == "email_otp_verification":
+        raise ProtocolError(
+            "OpenAI 要求邮箱验证码（email_otp_verification），该账号当前未在 OpenAI 开启 2FA 或本次登录强制走邮箱验证码",
+            code="email_otp_required",
+            retryable=False,
+        )
 
     stage("选择 Workspace 并捕获回调")
     hop = next_hop_url(verified_payload, password_payload)
