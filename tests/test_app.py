@@ -741,3 +741,74 @@ def test_legacy_sqlite_schema_migration(tmp_path: Path):
     migrated = AccountDB(legacy_db)
     counts = migrated.counts()
     assert counts["total"] == 0
+
+
+def test_onboard_all_workspaces_creates_multi_sub2_rows(tmp_path: Path):
+    def fake_all_ws(**kwargs):
+        em = kwargs["email"]
+        return [
+            CodexOAuthResult(
+                email=em,
+                access_token="at-ws-a",
+                refresh_token="rt-ws-a",
+                id_token="id-ws-a",
+                account_id="ws-aaaa-1111",
+                plan_type="team",
+                expires_at="2027-01-01T00:00:00Z",
+                last_refresh="2026-12-13T00:00:00Z",
+            ),
+            CodexOAuthResult(
+                email=em,
+                access_token="at-ws-b",
+                refresh_token="rt-ws-b",
+                id_token="id-ws-b",
+                account_id="ws-bbbb-2222",
+                plan_type="team",
+                expires_at="2027-01-01T00:00:00Z",
+                last_refresh="2026-12-13T00:00:00Z",
+            ),
+        ]
+
+    created_names: list[str] = []
+
+    class FakeSub2:
+        def create_account_from_oauth_result(self, oauth_res, *, name="", extra_notes=""):
+            created_names.append(name)
+            sid = "201" if oauth_res.account_id == "ws-aaaa-1111" else "202"
+            return {"id": sid, "created": True, "message": f"已入池 Sub2API #{sid}"}
+
+    app, _s, db = _make_app(
+        tmp_path,
+        env_text=(
+            "SUB2API_API_BASE=https://sub2.example.test\n"
+            "SUB2API_API_KEY=test-key\n"
+            "SUB2_GROUP_IDS=2,10\n"
+            "SUB2_POOL_ONLY=1\n"
+            "SUB2_VERIFY_AFTER_HEAL=0\n"
+        ),
+        all_workspace_fetcher=fake_all_ws,
+        sub2_client_factory=lambda _cfg: FakeSub2(),
+    )
+    client = app.test_client()
+
+    resp = client.post(
+        "/api/accounts/onboard",
+        json={"text": "multi@example.com----Pass123!----JBSWY3DPEHPK3PXP"},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["inserted"] == 1
+
+    for _ in range(80):
+        ov = client.get("/api/overview").get_json()
+        if not ov["batch"]["active"]:
+            break
+        time.sleep(0.05)
+
+    rows = db.list_accounts(include_secrets=True)
+    assert len(rows) == 2
+    assert {r["chatgpt_account_id"] for r in rows} == {"ws-aaaa-1111", "ws-bbbb-2222"}
+    assert {r["sub2_account_id"] for r in rows} == {"201", "202"}
+    assert all(r["has_material"] and r["status"] == "success" for r in rows)
+    assert created_names == ["multi@example.com (ws-aaaa-)", "multi@example.com (ws-bbbb-)"]

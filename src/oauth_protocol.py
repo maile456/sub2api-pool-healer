@@ -1071,6 +1071,158 @@ def exchange_code_for_tokens(
     return _token_response_to_result(token_resp, fallback_email=fallback_email, callback_url=callback_url)
 
 
+def list_session_workspaces(ps: ProtocolSession, *, exclude_free: bool = True) -> list[dict[str, Any]]:
+    """Extract all active workspaces from the current auth session cookie."""
+    cookie_payload = ps.auth_session_cookie_payload()
+    workspaces = cookie_payload.get("workspaces") if isinstance(cookie_payload, dict) else None
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if isinstance(workspaces, list):
+        for w in workspaces:
+            if not isinstance(w, dict):
+                continue
+            wid = str(w.get("id") or "").strip()
+            if not wid or wid.lower() in seen:
+                continue
+            if w.get("is_deactivated") or w.get("disabled"):
+                continue
+            plan = str(w.get("plan_type") or w.get("plan") or "").strip().lower()
+            struct = str(w.get("structure") or w.get("kind") or "").strip().lower()
+            if exclude_free and plan == "free":
+                continue
+            seen.add(wid.lower())
+            out.append({"id": wid, "plan_type": plan, "structure": struct, "name": str(w.get("name") or "").strip()})
+    if not out:
+        direct_wid = str((cookie_payload or {}).get("workspace_id") or "").strip()
+        if direct_wid:
+            out.append({"id": direct_wid, "plan_type": "", "structure": "", "name": ""})
+    # If paid/team workspaces exist and exclude_free is enabled, drop personal workspaces with unknown plan
+    if exclude_free and len(out) > 1:
+        non_personal = [w for w in out if w.get("structure") != "personal"]
+        if non_personal:
+            out = non_personal
+    return out
+
+
+def fetch_all_workspace_codex_oauth(
+    *,
+    email: str,
+    password: str,
+    totp_secret: str,
+    proxy: str = "",
+    timeout: float = 30,
+    locale: str = "",
+    user_agent: str = "",
+    sentinel_sv: str = DEFAULT_SENTINEL_SV,
+    max_pow_attempts: int = 500_000,
+    exclude_free: bool = True,
+    stage_cb: Callable[[str], None] | None = None,
+    log: Callable[[str], None] | None = None,
+    cancel_event: Any = None,
+) -> list[CodexOAuthResult]:
+    """Login once to discover all workspaces under an account, then harvest Codex OAuth for every paid workspace."""
+    emit = log or (lambda _m: None)
+    verifier, challenge = generate_pkce()
+    state = generate_state()
+    authorize_url = build_codex_authorize_url(state, challenge)
+    ps = ProtocolSession(
+        proxy=proxy,
+        timeout=timeout,
+        locale=locale,
+        user_agent=user_agent,
+        sentinel_sv=sentinel_sv,
+        log=emit,
+        cancel_event=cancel_event,
+    )
+    discovered_wids: list[str] = []
+    results: list[CodexOAuthResult] = []
+    fetched_wids: set[str] = set()
+    try:
+        callback_url, _ = obtain_codex_callback(
+            email=email,
+            password=password,
+            totp_secret=totp_secret,
+            authorize_url=authorize_url,
+            expected_state=state,
+            expected_redirect_uri=CODEX_REDIRECT_URI,
+            proxy=proxy,
+            timeout=timeout,
+            locale=locale,
+            user_agent=user_agent,
+            sentinel_sv=sentinel_sv,
+            max_pow_attempts=max_pow_attempts,
+            stage_cb=stage_cb,
+            log=emit,
+            cancel_event=cancel_event,
+            session=ps,
+        )
+        ws_list = list_session_workspaces(ps, exclude_free=exclude_free)
+        discovered_wids = [str(w["id"]).strip() for w in ws_list if str(w.get("id") or "").strip()]
+        emit(f"发现 {len(discovered_wids)} 个候选工作空间: {', '.join(w[:8] for w in discovered_wids) or '默认空间'}")
+
+        code, _ = extract_callback_params(callback_url, expected_state=state)
+        if stage_cb:
+            stage_cb("换取首个空间 OAuth")
+        first = exchange_code_for_tokens(
+            ps,
+            code=code,
+            code_verifier=verifier,
+            fallback_email=email,
+            callback_url=callback_url,
+        )
+        first_wid = str(first.account_id or "").strip()
+        if first_wid:
+            fetched_wids.add(first_wid.lower())
+        if not (exclude_free and str(first.plan_type or "").strip().lower() == "free"):
+            results.append(first)
+            emit(f"空间 [{first_wid[:8] or 'default'}] 取证成功 plan={first.plan_type or 'unknown'}")
+        else:
+            emit(f"跳过 Free 个人空间 [{first_wid[:8]}]")
+    finally:
+        ps.close()
+
+    remaining = [w for w in discovered_wids if w.lower() not in fetched_wids]
+    for idx, wid in enumerate(remaining, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if stage_cb:
+            stage_cb(f"获取空间 {idx + 1}/{len(remaining) + 1} ({wid[:8]})")
+        try:
+            res = fetch_codex_oauth(
+                email=email,
+                password=password,
+                totp_secret=totp_secret,
+                proxy=proxy,
+                timeout=timeout,
+                locale=locale,
+                user_agent=user_agent,
+                sentinel_sv=sentinel_sv,
+                max_pow_attempts=max_pow_attempts,
+                log=emit,
+                cancel_event=cancel_event,
+                target_workspace_id=wid,
+            )
+            r_wid = str(res.account_id or wid).strip()
+            if r_wid.lower() in fetched_wids:
+                continue
+            fetched_wids.add(r_wid.lower())
+            if exclude_free and str(res.plan_type or "").strip().lower() == "free":
+                emit(f"跳过 Free 个人空间 [{r_wid[:8]}]")
+                continue
+            results.append(res)
+            emit(f"空间 [{r_wid[:8]}] 取证成功 plan={res.plan_type or 'unknown'}")
+        except ProtocolError as exc:
+            emit(f"空间 [{wid[:8]}] 取证失败 [{exc.code}]: {exc}")
+            if exc.code in {"cancelled", "phone_required", "email_otp_required"}:
+                if not results:
+                    raise
+                break
+        except Exception as exc:
+            emit(f"空间 [{wid[:8]}] 取证异常: {exc}")
+
+    return results
+
+
 def fetch_codex_oauth(
     *,
     email: str,

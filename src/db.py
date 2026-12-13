@@ -660,6 +660,181 @@ class AccountDB:
             self._bump()
         return deleted
 
+    def upsert_onboarded_workspace_account(
+        self,
+        *,
+        seed_account_id: str,
+        email: str,
+        password: str,
+        totp_secret: str,
+        raw_material: str,
+        extra_url: str,
+        oauth_res: CodexOAuthResult,
+        sub2_account_id: str = "",
+        sub2_name: str = "",
+        message: str = "已枚举空间并入池 Sub2API",
+        verified_ok: bool | None = None,
+    ) -> str:
+        """Upsert a 1-to-1 (email, workspace_id) row after multi-workspace onboarding."""
+        norm_email = str(email or oauth_res.email or "").strip().casefold()
+        wid = str(oauth_res.account_id or "").strip()
+        s2_id = str(sub2_account_id or "").strip()
+        now = utc_now()
+        serialized = json.dumps(
+            {
+                "type": "codex",
+                "email": norm_email,
+                "account_id": wid,
+                "plan_type": oauth_res.plan_type,
+                "access_token": oauth_res.access_token,
+                "refresh_token": oauth_res.refresh_token,
+                "id_token": oauth_res.id_token,
+                "expired": oauth_res.expires_at,
+                "last_refresh": oauth_res.last_refresh,
+            },
+            ensure_ascii=False,
+        )
+        health = "healthy" if verified_ok is not False else "error"
+        sub2_err = "" if verified_ok is not False else message[:480]
+
+        conn = self._connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            target_id = ""
+            if s2_id:
+                r = conn.execute("SELECT id FROM accounts WHERE sub2_account_id = ?", (s2_id,)).fetchone()
+                if r:
+                    target_id = str(r["id"])
+            if not target_id and wid:
+                r = conn.execute(
+                    "SELECT id FROM accounts WHERE LOWER(email) = ? AND chatgpt_account_id = ?",
+                    (norm_email, wid),
+                ).fetchone()
+                if r:
+                    target_id = str(r["id"])
+            if not target_id and seed_account_id:
+                r = conn.execute(
+                    "SELECT id, chatgpt_account_id, sub2_account_id FROM accounts WHERE id = ?",
+                    (str(seed_account_id),),
+                ).fetchone()
+                if r and (
+                    (not str(r["chatgpt_account_id"] or "").strip() and not str(r["sub2_account_id"] or "").strip())
+                    or (wid and str(r["chatgpt_account_id"] or "").strip() == wid)
+                ):
+                    target_id = str(r["id"])
+
+            if target_id:
+                conn.execute(
+                    """
+                    UPDATE accounts
+                       SET email = ?,
+                           password = CASE WHEN ? != '' THEN ? ELSE password END,
+                           totp_secret = CASE WHEN ? != '' THEN ? ELSE totp_secret END,
+                           raw_material = CASE WHEN ? != '' THEN ? ELSE raw_material END,
+                           extra_url = CASE WHEN ? != '' THEN ? ELSE extra_url END,
+                           access_token = ?,
+                           refresh_token = CASE WHEN ? != '' THEN ? ELSE refresh_token END,
+                           id_token = CASE WHEN ? != '' THEN ? ELSE id_token END,
+                           token_json = ?,
+                           expires_at = ?,
+                           last_refresh = ?,
+                           plan_type = CASE WHEN ? != '' THEN ? ELSE plan_type END,
+                           chatgpt_account_id = CASE WHEN ? != '' THEN ? ELSE chatgpt_account_id END,
+                           sub2_account_id = CASE WHEN ? != '' THEN ? ELSE sub2_account_id END,
+                           sub2_name = CASE WHEN ? != '' THEN ? ELSE sub2_name END,
+                           sub2_pushed_at = CASE WHEN ? != '' THEN ? ELSE sub2_pushed_at END,
+                           sub2_status = CASE WHEN ? != '' THEN 'active' ELSE sub2_status END,
+                           sub2_health = CASE WHEN ? != '' THEN ? ELSE sub2_health END,
+                           sub2_schedulable = CASE WHEN ? != '' THEN 1 ELSE sub2_schedulable END,
+                           sub2_error = ?,
+                           sub2_message = ?,
+                           sub2_synced_at = CASE WHEN ? != '' THEN ? ELSE sub2_synced_at END,
+                           status = 'success',
+                           stage = CASE WHEN ? != '' THEN '已枚举入池 Sub2' ELSE '已拿多空间 OAuth' END,
+                           message = ?,
+                           error_code = '',
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        email or norm_email,
+                        password, password,
+                        totp_secret, totp_secret,
+                        raw_material, raw_material,
+                        extra_url, extra_url,
+                        oauth_res.access_token,
+                        oauth_res.refresh_token, oauth_res.refresh_token,
+                        oauth_res.id_token, oauth_res.id_token,
+                        serialized,
+                        oauth_res.expires_at,
+                        oauth_res.last_refresh,
+                        oauth_res.plan_type, oauth_res.plan_type,
+                        wid, wid,
+                        s2_id, s2_id,
+                        sub2_name, sub2_name,
+                        s2_id, now,
+                        s2_id,
+                        s2_id, health,
+                        s2_id,
+                        sub2_err,
+                        message[:500],
+                        s2_id, now,
+                        s2_id,
+                        message[:500],
+                        now,
+                        target_id,
+                    ),
+                )
+            else:
+                target_id = f"sub2_{s2_id}" if s2_id else account_id_for_email(f"{norm_email}:{wid or now}")
+                conn.execute(
+                    """
+                    INSERT INTO accounts (
+                        id, email, password, totp_secret, raw_material, extra_url,
+                        status, stage, message, error_code,
+                        access_token, refresh_token, id_token, token_json,
+                        expires_at, last_refresh, plan_type, chatgpt_account_id,
+                        sub2_account_id, sub2_name, sub2_pushed_at, sub2_status,
+                        sub2_health, sub2_schedulable, sub2_error, sub2_message,
+                        sub2_synced_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'success', ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_id,
+                        email or norm_email,
+                        password,
+                        totp_secret,
+                        raw_material,
+                        extra_url,
+                        "已枚举入池 Sub2" if s2_id else "已拿多空间 OAuth",
+                        message[:500],
+                        oauth_res.access_token,
+                        oauth_res.refresh_token,
+                        oauth_res.id_token,
+                        serialized,
+                        oauth_res.expires_at,
+                        oauth_res.last_refresh,
+                        oauth_res.plan_type,
+                        wid,
+                        s2_id,
+                        sub2_name,
+                        now if s2_id else "",
+                        "active" if s2_id else "",
+                        health if s2_id else "",
+                        sub2_err,
+                        message[:500],
+                        now if s2_id else "",
+                        now,
+                        now,
+                    ),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self._bump()
+        return target_id
+
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, *, include_secrets: bool = False) -> dict[str, Any]:
         d = dict(row)

@@ -11,6 +11,7 @@ from .db import AccountDB, utc_now
 from .oauth_protocol import (
     CodexOAuthResult,
     ProtocolError,
+    fetch_all_workspace_codex_oauth,
     fetch_codex_oauth,
     obtain_codex_callback,
     refresh_oauth_token,
@@ -21,9 +22,9 @@ from .sub2api_client import Sub2ApiClient, Sub2ApiConfig, parse_group_ids
 
 
 class OAuthBatchScheduler:
-    """Concurrent OAuth + Sub2API pool maintenance scheduler (local, sub2, heal_sub2, refresh)."""
+    """Concurrent OAuth + Sub2API pool maintenance scheduler (local, sub2, heal_sub2, onboard_all, refresh)."""
 
-    VALID_MODES = {"local", "sub2", "heal_sub2", "refresh"}
+    VALID_MODES = {"local", "sub2", "heal_sub2", "onboard_all", "refresh"}
 
     def __init__(
         self,
@@ -32,6 +33,7 @@ class OAuthBatchScheduler:
         *,
         proxy_router: ProxyHealthRouter | None = None,
         oauth_fetcher: Callable[..., CodexOAuthResult] | None = None,
+        all_workspace_fetcher: Callable[..., list[CodexOAuthResult]] | None = None,
         token_refresher: Callable[..., CodexOAuthResult] | None = None,
         callback_runner: Callable[..., tuple[str, Any]] | None = None,
         sub2_client_factory: Callable[[Sub2ApiConfig], Sub2ApiClient] | None = None,
@@ -41,6 +43,7 @@ class OAuthBatchScheduler:
         self.db = db
         self.proxy_router = proxy_router or ProxyHealthRouter()
         self._oauth_fetcher = oauth_fetcher or fetch_codex_oauth
+        self._all_workspace_fetcher = all_workspace_fetcher or fetch_all_workspace_codex_oauth
         self._token_refresher = token_refresher or refresh_oauth_token
         self._callback_runner = callback_runner or obtain_codex_callback
         self._sub2_client_factory = sub2_client_factory or (lambda cfg: Sub2ApiClient(cfg))
@@ -220,7 +223,7 @@ class OAuthBatchScheduler:
         eff_mode = str(mode or "heal_sub2").strip().lower()
         if eff_mode not in self.VALID_MODES:
             raise ValueError(f"不支持的执行模式: {eff_mode}")
-        if eff_mode in {"sub2", "heal_sub2"} and not self.sub2_config().api_base.strip():
+        if eff_mode in {"sub2", "heal_sub2", "onboard_all"} and not self.sub2_config().api_base.strip():
             raise ValueError("尚未配置 Sub2API 服务地址，请先前往「Sub2API 与代理配置」填写并保存")
 
         max_conc = self.settings.get_int("MAX_CONCURRENCY", 5, minimum=1, maximum=20)
@@ -377,7 +380,7 @@ class OAuthBatchScheduler:
             max_cf_attempts = max(max_attempts, min(len(pool), 8)) if (retry_limit > 0 and len(pool) > 1) else max_attempts
             last_error = ""
             last_code = ""
-            needs_sub2 = mode in {"sub2", "heal_sub2"}
+            needs_sub2 = mode in {"sub2", "heal_sub2", "onboard_all"}
             sub2_client = self.make_sub2_client() if needs_sub2 else None
             pk_args = self._protocol_kwargs()
             verify_after_heal = self.settings.get_bool("SUB2_VERIFY_AFTER_HEAL", True)
@@ -427,6 +430,80 @@ class OAuthBatchScheduler:
 
                     if not acc.get("has_material"):
                         raise ProtocolError("缺少本地账密或 2FA 密钥，请先导入对应账密2FA底料", code="missing_material", retryable=False)
+
+                    if mode == "onboard_all":
+                        assert sub2_client is not None
+                        _stage("枚举全部付费空间并取证")
+                        ws_results = self._all_workspace_fetcher(
+                            email=email,
+                            password=acc["password"],
+                            totp_secret=acc["totp_secret"],
+                            proxy=proxy,
+                            exclude_free=True,
+                            stage_cb=_stage,
+                            log=lambda m: self.db.append_log(account_id, m),
+                            cancel_event=cancel_event,
+                            **pk_args,
+                        )
+                        if proxy:
+                            self.proxy_router.record_success(proxy)
+                        if not ws_results:
+                            raise ProtocolError(
+                                "未在该账号下发现可用的付费工作空间凭证（已排除 Free 空间）",
+                                code="no_paid_workspaces",
+                                retryable=False,
+                            )
+
+                        pushed_cnt = 0
+                        push_errs: list[str] = []
+                        for idx, res in enumerate(ws_results, start=1):
+                            wid_short = str(res.account_id or "")[:8]
+                            disp_name = f"{email} ({wid_short})" if wid_short else email
+                            _stage(f"入池 Sub2 ({idx}/{len(ws_results)} · {wid_short or 'default'})")
+                            try:
+                                push_res = sub2_client.create_account_from_oauth_result(res, name=disp_name)
+                                s2_id = str(push_res.get("id") or "").strip()
+                                verified_ok: bool | None = None
+                                done_msg = str(push_res.get("message") or f"已入池 Sub2 #{s2_id}")
+                                if verify_after_heal and s2_id:
+                                    t_res = sub2_client.test_account(s2_id)
+                                    verified_ok = bool(t_res.get("ok"))
+                                    if verified_ok:
+                                        done_msg = f"Sub2 #{s2_id} ({wid_short}) 入池 + 验活通过"
+                                    else:
+                                        done_msg = f"Sub2 #{s2_id} ({wid_short}) 已入池，Test 未过: {t_res.get('error') or 'unknown'}"
+                                self.db.upsert_onboarded_workspace_account(
+                                    seed_account_id=account_id,
+                                    email=email,
+                                    password=acc.get("password") or "",
+                                    totp_secret=acc.get("totp_secret") or "",
+                                    raw_material=acc.get("raw_material") or "",
+                                    extra_url=acc.get("extra_url") or "",
+                                    oauth_res=res,
+                                    sub2_account_id=s2_id,
+                                    sub2_name=disp_name,
+                                    message=done_msg,
+                                    verified_ok=verified_ok,
+                                )
+                                self.db.append_log(account_id, f"空间 [{wid_short or 'default'}] 入池成功: {done_msg}")
+                                pushed_cnt += 1
+                            except Exception as p_exc:
+                                err_str = f"{wid_short or 'default'}: {p_exc}"
+                                push_errs.append(err_str)
+                                self.db.append_log(account_id, f"空间 [{wid_short or 'default'}] 入池失败: {p_exc}", level="WARNING")
+
+                        if pushed_cnt == 0:
+                            raise ProtocolError(
+                                f"枚举到 {len(ws_results)} 个空间，但推入 Sub2API 全部失败: {'; '.join(push_errs[:2])}",
+                                code="onboard_sub2_failed",
+                                retryable=False,
+                            )
+                        summary_msg = f"枚举 {len(ws_results)} 个付费空间，成功入池 Sub2API {pushed_cnt}/{len(ws_results)}"
+                        if push_errs:
+                            summary_msg += f"（部分失败: {push_errs[0][:80]}）"
+                        self.db.update_status(account_id, status="success", stage="已枚举入池 Sub2", message=summary_msg)
+                        self.db.append_log(account_id, summary_msg)
+                        return True
 
                     if mode == "heal_sub2" and acc.get("sub2_account_id"):
                         assert sub2_client is not None

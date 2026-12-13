@@ -96,6 +96,7 @@
                 <button id="btnOpenImportModal" class="btn">+ 导入账密2FA</button>
                 <button id="btnSyncSub2" class="btn cyan" title="从 Sub2API 拉取全量 OpenAI OAuth 账号并自动按邮箱匹配本地 2FA">🔄 同步号池</button>
                 <button id="btnRunHeal" class="btn primary" title="对已在 Sub2API 且有本地 2FA 的 401/失效账号重登并原地覆写凭证 + 测活">⚡ 重登修复 Sub2</button>
+                <button id="btnRunOnboardAll" class="btn cyan" title="自动枚举账号名下全部付费工作空间，逐空间获取 Codex OAuth 并批量新建/关联入池 Sub2API（自动过滤 Free）">🌐 枚举全空间入池</button>
                 <button id="btnRunSub2" class="btn amber" title="对未入池的本地账号通过 Sub2API generate-auth-url 协议登录后新建入池">🚀 新建入池</button>
                 <button id="btnRunLocal" class="btn" title="纯协议登录 Codex OAuth + PKCE 换回完整 refresh_token / access_token / id_token">🔑 仅拿 OAuth</button>
                 <button id="btnRunRefresh" class="btn good sm" title="使用已保存 refresh_token 1 秒极速刷新 access_token 与套餐">1s 刷 Token</button>
@@ -389,9 +390,10 @@
         <label class="inline-check" title="选择点「导入并立即执行」后执行的模式">
           <span>执行方式：</span>
           <select id="selImportMode" style="width:auto;padding:4px 10px">
-            <option value="heal_sub2">重登并原地修复 Sub2API（匹配同邮箱账号）</option>
-            <option value="sub2">新建推入 Sub2API 入池</option>
-            <option value="local">仅拿本地 OAuth（refresh_token + access_token）</option>
+            <option value="onboard_all">🌐 枚举全部付费空间并批量入池 Sub2API（新号建池推荐）</option>
+            <option value="heal_sub2">⚡ 重登并原地修复 Sub2API（匹配同邮箱账号）</option>
+            <option value="sub2">🚀 单空间新建推入 Sub2API 入池</option>
+            <option value="local">🔑 仅拿本地 OAuth（refresh_token + access_token）</option>
           </select>
         </label>
       </div>
@@ -514,6 +516,6 @@
 
   <div id="rowActionMenu" class="row-menu" hidden></div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=20261211_6"></script>
+  <script src="/static/app.js?v=20261213_1"></script>
 </body>
 </html>

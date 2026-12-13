@@ -391,6 +391,85 @@ class Sub2ApiClient:
                 res = res2
         return res
 
+    def find_existing_account_id(self, *, email: str = "", account_id: str = "") -> str:
+        em = str(email or "").strip().casefold()
+        wid = str(account_id or "").strip().casefold()
+        if not em and not wid:
+            return ""
+        for it in self.list_openai_accounts(page_size=100):
+            creds = it.get("credentials") if isinstance(it.get("credentials"), dict) else {}
+            it_wid = str(creds.get("chatgpt_account_id") or creds.get("account_id") or "").strip().casefold()
+            it_em = str(creds.get("email") or "").strip().casefold()
+            it_name = str(it.get("name") or "").strip().casefold()
+            if wid and it_wid == wid:
+                if not em or it_em == em or (em in it_name):
+                    return str(it.get("id") or "").strip()
+        return ""
+
+    def update_account_groups(self, sub2_account_id: str | int, group_ids: tuple[int, ...] | list[int]) -> dict[str, Any]:
+        aid = str(sub2_account_id or "").strip()
+        gids = [int(g) for g in group_ids if int(g) > 0]
+        if not aid or not gids:
+            return {}
+        return self._request_json("PUT", f"/api/v1/admin/accounts/{aid}", {"group_ids": gids})
+
+    def create_account_from_oauth_result(
+        self,
+        oauth_res: CodexOAuthResult,
+        *,
+        name: str = "",
+        extra_notes: str = "",
+    ) -> dict[str, Any]:
+        """Directly create an OpenAI OAuth account in Sub2API; auto-link & update on HTTP 409."""
+        creds: dict[str, Any] = {
+            "client_id": CODEX_CLIENT_ID,
+            "access_token": oauth_res.access_token,
+            "refresh_token": oauth_res.refresh_token,
+        }
+        if oauth_res.id_token:
+            creds["id_token"] = oauth_res.id_token
+        if oauth_res.account_id:
+            creds["chatgpt_account_id"] = oauth_res.account_id
+            creds["account_id"] = oauth_res.account_id
+        if oauth_res.expires_at:
+            creds["expires_at"] = oauth_res.expires_at
+        if oauth_res.plan_type:
+            creds["plan_type"] = oauth_res.plan_type
+        if oauth_res.email:
+            creds["email"] = oauth_res.email
+
+        body: dict[str, Any] = {
+            "name": name or oauth_res.email or "codex-oauth",
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": creds,
+            "concurrency": max(1, int(self.cfg.concurrency or 3)),
+            "priority": max(0, int(self.cfg.priority if self.cfg.priority is not None else 50)),
+        }
+        if extra_notes:
+            body["notes"] = extra_notes
+        if self.cfg.group_ids:
+            body["group_ids"] = [int(g) for g in self.cfg.group_ids if int(g) > 0]
+        if str(self.cfg.proxy_key or "").strip():
+            body["proxy_key"] = str(self.cfg.proxy_key).strip()
+        try:
+            payload = self._request_json("POST", "/api/v1/admin/accounts", body)
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            sub2_id = _first_non_empty(data.get("id"), data.get("account_id"), payload.get("id"))
+            return {"id": sub2_id, "created": True, "message": f"已入池 Sub2API #{sub2_id}", "raw": payload}
+        except ProtocolError as exc:
+            if exc.status == 409:
+                existing_id = self.find_existing_account_id(email=oauth_res.email, account_id=oauth_res.account_id)
+                if existing_id:
+                    self.apply_oauth_credentials(existing_id, oauth_res)
+                    if self.cfg.group_ids:
+                        try:
+                            self.update_account_groups(existing_id, self.cfg.group_ids)
+                        except Exception:
+                            pass
+                    return {"id": existing_id, "updated": True, "message": f"已自动关联并更新 Sub2API #{existing_id}"}
+            raise
+
     def generate_auth_url(self) -> dict[str, Any]:
         path = str(self.cfg.auth_url_path or "/api/v1/admin/openai/generate-auth-url").strip()
         payload = self._request_json("POST", path, {})

@@ -156,14 +156,21 @@ function updateSelectionUI() {
   if ($('#selCountBadge')) $('#selCountBadge').textContent = String(n);
 
   if ($('#btnRunHeal')) $('#btnRunHeal').textContent = n ? `⚡ 重登修复 (${n})` : '⚡ 重登修复 Sub2';
+  if ($('#btnRunOnboardAll')) $('#btnRunOnboardAll').textContent = n ? `🌐 枚举入池 (${n})` : '🌐 枚举全空间入池';
   if ($('#btnRunLocal')) $('#btnRunLocal').textContent = n ? `🔑 仅拿 OAuth (${n})` : '🔑 仅拿 OAuth';
   if ($('#btnRunSub2')) $('#btnRunSub2').textContent = n ? `🚀 新建入池 (${n})` : '🚀 新建入池';
   if ($('#btnRunRefresh')) $('#btnRunRefresh').textContent = n ? `1s 刷 Token (${n})` : '1s 刷 Token';
 
-  const impMode = $('#selImportMode')?.value || 'heal_sub2';
+  const impMode = $('#selImportMode')?.value || 'onboard_all';
   if ($('#btnImportAndRun')) {
     $('#btnImportAndRun').textContent =
-      impMode === 'heal_sub2' ? '导入并重登修复 Sub2' : impMode === 'sub2' ? '导入并新建入池' : '导入并拿本地 OAuth';
+      impMode === 'onboard_all'
+        ? '导入并枚举全空间入池'
+        : impMode === 'heal_sub2'
+        ? '导入并重登修复 Sub2'
+        : impMode === 'sub2'
+        ? '导入并新建入池'
+        : '导入并拿本地 OAuth';
   }
 
   if ($('#btnQuickCopyExport')) {
@@ -489,8 +496,9 @@ $('#selImportMode')?.addEventListener('change', updateSelectionUI);
 
 async function doImport(autoRun) {
   const text = $('#importText').value;
-  const mode = $('#selImportMode')?.value || 'heal_sub2';
-  const res = await api('/api/accounts/import', { method: 'POST', body: JSON.stringify({ text }) });
+  const mode = $('#selImportMode')?.value || 'onboard_all';
+  const importBody = mode === 'onboard_all' ? { text, pool_only: false } : { text };
+  const res = await api('/api/accounts/import', { method: 'POST', body: JSON.stringify(importBody) });
   $('#importHint').textContent = `新增 ${res.inserted} · 更新 ${res.updated}${res.invalid ? ` · 无效 ${res.invalid}` : ''}`;
   $('#importText').value = '';
   updateImportCounter();
@@ -600,6 +608,7 @@ $('#btnSyncSub2')?.addEventListener('click', syncSub2Pool);
 $('#patrolBadge')?.addEventListener('click', toggleAutoPatrol);
 $('#btnPatrolNow')?.addEventListener('click', runPatrolNow);
 $('#btnRunHeal')?.addEventListener('click', () => startBatch('heal_sub2').catch((e) => toast(e.message)));
+$('#btnRunOnboardAll')?.addEventListener('click', () => startBatch('onboard_all').catch((e) => toast(e.message)));
 $('#btnRunLocal').addEventListener('click', () => startBatch('local').catch((e) => toast(e.message)));
 $('#btnRunSub2').addEventListener('click', () => startBatch('sub2').catch((e) => toast(e.message)));
 $('#btnRunRefresh').addEventListener('click', () => startBatch('refresh').catch((e) => toast(e.message)));

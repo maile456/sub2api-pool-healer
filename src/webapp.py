@@ -250,6 +250,40 @@ def create_app(
         result = store.import_text(text, pool_only=pool_only)
         return jsonify({"ok": True, **result, "counts": store.counts()})
 
+    @app.post("/api/accounts/onboard")
+    def api_accounts_onboard():
+        """Import new accounts (bypassing pool_only) and immediately enumerate all paid workspaces into Sub2API."""
+        data = request.get_json(silent=True) or {}
+        text = str(data.get("text") or "")
+        if not text.strip():
+            return jsonify({"ok": False, "error": "请粘贴至少一行账号（email----password----2fa）"}), 400
+        result = store.import_text(text, pool_only=False)
+        imported_ids = list(result.get("imported_ids") or [])
+        if not imported_ids:
+            return jsonify({"ok": False, "error": "未识别到有效的账号行", **result}), 400
+        # Deduplicate by email so each newly imported email runs multi-workspace discovery once
+        seen_emails: set[str] = set()
+        dedup_ids: list[str] = []
+        for aid in imported_ids:
+            acc = store.get_account(aid, include_secrets=False)
+            em = str((acc or {}).get("email") or "").strip().casefold()
+            if em and em in seen_emails:
+                continue
+            if em:
+                seen_emails.add(em)
+            dedup_ids.append(aid)
+        try:
+            state = runner.start_batch(
+                dedup_ids,
+                mode="onboard_all",
+                concurrency=data.get("concurrency"),
+                retry_limit=data.get("retry_limit"),
+                append=bool(data.get("append", True)),
+            )
+        except (RuntimeError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc), **result}), 400
+        return jsonify({"ok": True, **result, "batch": state, "counts": store.counts()})
+
     @app.delete("/api/accounts/<account_id>")
     def api_account_delete(account_id: str):
         deleted = store.delete_accounts([account_id])
@@ -410,6 +444,18 @@ def create_app(
                             for r in rows
                             if r.get("sub2_health") in {"needs_relogin", "error"} or not r.get("sub2_account_id")
                         ]
+            elif mode == "onboard_all":
+                seen_em: set[str] = set()
+                uniq_rows: list[dict[str, Any]] = []
+                for r in rows:
+                    if not r.get("has_material"):
+                        continue
+                    em = str(r.get("email") or "").strip().casefold()
+                    if em in seen_em:
+                        continue
+                    seen_em.add(em)
+                    uniq_rows.append(r)
+                rows = uniq_rows
             elif only_unfinished:
                 rows = [r for r in rows if r.get("has_material")]
                 if mode == "sub2":
