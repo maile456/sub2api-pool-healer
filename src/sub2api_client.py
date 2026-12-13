@@ -194,7 +194,15 @@ class Sub2ApiClient:
             headers[auth_header] = f"{prefix} {key}".strip() if prefix else key
         return headers
 
-    def _request_raw(self, method: str, path: str, body: dict[str, Any] | None = None, *, accept: str = "application/json") -> tuple[int, str, dict[str, Any]]:
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        accept: str = "application/json",
+        timeout_override: float | None = None,
+    ) -> tuple[int, str, dict[str, Any]]:
         base = self._base()
         norm_path = "/" + str(path or "").lstrip("/")
         url = f"{base}{norm_path}"
@@ -203,6 +211,7 @@ class Sub2ApiClient:
             headers["Accept"] = accept
         owns_session = self._http is None
         sess = self._http or cffi_requests.Session()
+        eff_timeout = float(timeout_override) if timeout_override is not None else float(self.cfg.timeout or 20.0)
         try:
             try:
                 resp = sess.request(
@@ -210,7 +219,7 @@ class Sub2ApiClient:
                     url,
                     headers=headers,
                     data=None if body is None else json.dumps(body, ensure_ascii=False),
-                    timeout=float(self.cfg.timeout or 20.0),
+                    timeout=eff_timeout,
                 )
             except Exception as exc:
                 raise ProtocolError(
@@ -364,11 +373,13 @@ class Sub2ApiClient:
             raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
 
         body = {"model_id": model_id} if model_id else {}
+        test_timeout = max(60.0, float(self.cfg.timeout or 20.0))
         _, raw_text, payload = self._request_raw(
             "POST",
             f"/api/v1/admin/accounts/{aid}/test",
             body,
             accept="text/event-stream, application/json",
+            timeout_override=test_timeout,
         )
         res = self._parse_test_sse(raw_text, payload)
         if res.get("ok") or model_id:
@@ -382,6 +393,7 @@ class Sub2ApiClient:
                     f"/api/v1/admin/accounts/{aid}/test",
                     {"model_id": cand},
                     accept="text/event-stream, application/json",
+                    timeout_override=test_timeout,
                 )
                 res2 = self._parse_test_sse(r2, p2)
                 if res2.get("ok"):

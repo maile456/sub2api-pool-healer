@@ -466,12 +466,17 @@ class OAuthBatchScheduler:
                                 verified_ok: bool | None = None
                                 done_msg = str(push_res.get("message") or f"已入池 Sub2 #{s2_id}")
                                 if verify_after_heal and s2_id:
-                                    t_res = sub2_client.test_account(s2_id)
-                                    verified_ok = bool(t_res.get("ok"))
-                                    if verified_ok:
-                                        done_msg = f"Sub2 #{s2_id} ({wid_short}) 入池 + 验活通过"
-                                    else:
-                                        done_msg = f"Sub2 #{s2_id} ({wid_short}) 已入池，Test 未过: {t_res.get('error') or 'unknown'}"
+                                    try:
+                                        t_res = sub2_client.test_account(s2_id)
+                                        verified_ok = bool(t_res.get("ok"))
+                                        if verified_ok:
+                                            done_msg = f"Sub2 #{s2_id} ({wid_short}) 入池 + 验活通过"
+                                        else:
+                                            done_msg = f"Sub2 #{s2_id} ({wid_short}) 已入池，Test 未过: {t_res.get('error') or 'unknown'}"
+                                    except Exception as t_exc:
+                                        verified_ok = None
+                                        done_msg = f"Sub2 #{s2_id} ({wid_short}) 已入池（Test 验活超时，已跳过）"
+                                        self.db.append_log(account_id, f"{done_msg}: {t_exc}", level="WARNING")
                                 self.db.upsert_onboarded_workspace_account(
                                     seed_account_id=account_id,
                                     email=email,
@@ -534,14 +539,20 @@ class OAuthBatchScheduler:
                         done_msg = f"Sub2 #{sub2_id} 已重登回写凭证"
                         if verify_after_heal:
                             _stage("Sub2 Test 验活")
-                            test_res = sub2_client.test_account(sub2_id)
-                            verified_ok = bool(test_res.get("ok"))
-                            if verified_ok:
-                                done_msg = f"Sub2 #{sub2_id} 重登回写 + Test 验活通过"
-                                self.db.append_log(account_id, done_msg)
-                            else:
-                                done_msg = f"凭证已回写 Sub2 #{sub2_id}，但 Test 未过: {test_res.get('error') or 'unknown'}"
-                                self.db.append_log(account_id, done_msg, level="WARNING")
+                            try:
+                                test_res = sub2_client.test_account(sub2_id)
+                                verified_ok = bool(test_res.get("ok"))
+                                if verified_ok:
+                                    done_msg = f"Sub2 #{sub2_id} 重登回写 + Test 验活通过"
+                                    self.db.append_log(account_id, done_msg)
+                                else:
+                                    done_msg = f"凭证已回写 Sub2 #{sub2_id}，但 Test 未过: {test_res.get('error') or 'unknown'}"
+                                    self.db.append_log(account_id, done_msg, level="WARNING")
+                            except Exception as test_exc:
+                                # Credentials were already applied to Sub2API; never redo the whole 2FA relogin on /test timeout
+                                verified_ok = None
+                                done_msg = f"Sub2 #{sub2_id} 凭证已回写（Test 验活超时/波动，已跳过重登）"
+                                self.db.append_log(account_id, f"{done_msg}: {test_exc}", level="WARNING")
 
                         self.db.save_sub2_pushed(
                             account_id,
