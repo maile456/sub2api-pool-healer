@@ -103,6 +103,23 @@ _DEACTIVATED_MARKERS = ("account_deactivated", "account_deleted", "account_banne
 _RATE_LIMIT_MARKERS = ("429", "rate limit", "rate_limit", "usage limit", "usage_limit", "too many requests", "overload")
 
 
+def _is_future_iso_timestamp(value: Any) -> bool:
+    """Return True only if value is a parseable timestamp strictly in the future."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt > datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
 def classify_sub2_account(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize one Sub2API GET /api/v1/admin/accounts item and classify whether 2FA relogin is needed."""
     creds = raw.get("credentials") if isinstance(raw.get("credentials"), dict) else {}
@@ -119,12 +136,14 @@ def classify_sub2_account(raw: dict[str, Any]) -> dict[str, Any]:
     combined_err = " | ".join(p for p in (err_msg, temp_reason) if p)
     low = combined_err.lower()
 
-    has_rate_limit_ts = bool(raw.get("rate_limit_reset_at") or raw.get("overload_until"))
+    has_active_rate_limit = _is_future_iso_timestamp(raw.get("rate_limit_reset_at")) or _is_future_iso_timestamp(
+        raw.get("overload_until")
+    )
     if any(k in low for k in _DEACTIVATED_MARKERS):
         health = "deactivated"
     elif any(k in low for k in _RELOGIN_MARKERS):
         health = "needs_relogin"
-    elif any(k in low for k in _RATE_LIMIT_MARKERS) or (has_rate_limit_ts and status != "error"):
+    elif any(k in low for k in _RATE_LIMIT_MARKERS) or (has_active_rate_limit and status != "error"):
         health = "rate_limited"
     elif status == "error" or not schedulable or err_msg:
         health = "error"
