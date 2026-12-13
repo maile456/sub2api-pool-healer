@@ -259,10 +259,15 @@
             <input type="checkbox" id="cfgAutoPatrol"> 启用后台定时自动巡检（401 自愈）
           </label>
         </div>
-        <div class="row-actions" style="margin-top:14px">
+        <div class="row-actions" style="margin-top:14px;flex-wrap:wrap">
           <button id="btnTestSub2" class="btn good">测试 Sub2API 与号池连通</button>
+          <button id="btnLoadSub2Groups" class="btn cyan" type="button" title="拉取 Sub2API 全部分组 ID，点击下方分组标签可直接勾选/取消">📂 拉取分组 ID</button>
           <button id="btnSaveSettingsSub2" class="btn primary">保存配置</button>
           <span id="sub2TestHint" class="muted"></span>
+        </div>
+        <div id="sub2GroupsBox" hidden style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:rgba(7,13,25,0.45)">
+          <div class="muted" style="font-size:12px;margin-bottom:8px">点击分组可快速勾选 / 取消到「默认入池分组 ID」（支持多选，逗号分隔）：</div>
+          <div id="sub2GroupsList" style="display:flex;gap:8px;flex-wrap:wrap"></div>
         </div>
       </div>
 
@@ -516,6 +521,6 @@
 
   <div id="rowActionMenu" class="row-menu" hidden></div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=20261213_1"></script>
+  <script src="/static/app.js?v=20261213_2"></script>
 </body>
 </html>

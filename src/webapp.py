@@ -402,6 +402,14 @@ def create_app(
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 502
 
+    @app.get("/api/sub2api/groups")
+    def api_sub2api_groups():
+        try:
+            groups = runner.make_sub2_client().list_groups()
+            return jsonify({"ok": True, "groups": groups})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc), "groups": []}), 400
+
     @app.post("/api/sub2api/patrol")
     def api_sub2api_patrol():
         data = request.get_json(silent=True) or {}

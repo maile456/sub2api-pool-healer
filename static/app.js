@@ -1225,6 +1225,76 @@ $('#btnTestSub2').addEventListener('click', async () => {
   }
 });
 
+let cachedSub2Groups = [];
+function renderSub2Groups() {
+  const box = $('#sub2GroupsBox');
+  const list = $('#sub2GroupsList');
+  if (!box || !list) return;
+  if (!cachedSub2Groups.length) {
+    box.hidden = true;
+    return;
+  }
+  const selected = new Set(
+    String($('#cfgSub2GroupIds')?.value || '')
+      .split(/[\s,]+/)
+      .map((x) => x.trim())
+      .filter(Boolean),
+  );
+  box.hidden = false;
+  list.innerHTML = cachedSub2Groups
+    .map((g) => {
+      const gid = String(g.id ?? '').trim();
+      const on = selected.has(gid);
+      const rate = g.rate_multiplier != null ? ` ${g.rate_multiplier}x` : '';
+      const plat = g.platform ? ` · ${g.platform}` : '';
+      return `<button type="button" class="btn xs ${on ? 'primary' : 'ghost'}" data-pick-gid="${esc(gid)}">${on ? '✓ ' : ''}#${esc(gid)} ${esc(g.name || '未命名')}${esc(plat)}${esc(rate)}</button>`;
+    })
+    .join('');
+}
+
+$('#sub2GroupsList')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-pick-gid]');
+  if (!btn) return;
+  const gid = btn.getAttribute('data-pick-gid');
+  const inp = $('#cfgSub2GroupIds');
+  if (!gid || !inp) return;
+  const cur = String(inp.value || '')
+    .split(/[\s,]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const idx = cur.indexOf(gid);
+  if (idx >= 0) cur.splice(idx, 1);
+  else cur.push(gid);
+  inp.value = cur.join(',');
+  renderSub2Groups();
+});
+
+$('#cfgSub2GroupIds')?.addEventListener('input', () => {
+  if (cachedSub2Groups.length) renderSub2Groups();
+});
+
+$('#btnLoadSub2Groups')?.addEventListener('click', async () => {
+  const btn = $('#btnLoadSub2Groups');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/sub2api/groups');
+    cachedSub2Groups = res.groups || [];
+    if (!cachedSub2Groups.length) {
+      $('#sub2TestHint').textContent = '未拉取到任何分组';
+      toast('未拉取到任何分组');
+    } else {
+      renderSub2Groups();
+      $('#sub2TestHint').textContent = `已拉取 ${cachedSub2Groups.length} 个分组，点击下方标签可多选`;
+      toast(`已拉取 ${cachedSub2Groups.length} 个分组`);
+    }
+  } catch (e) {
+    $('#sub2TestHint').textContent = e.message;
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('#btnProbeProxies').addEventListener('click', async () => {
   const btn = $('#btnProbeProxies');
   btn.disabled = true;

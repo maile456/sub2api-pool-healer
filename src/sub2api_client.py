@@ -391,6 +391,15 @@ class Sub2ApiClient:
                 res = res2
         return res
 
+    def list_groups(self) -> list[dict[str, Any]]:
+        """Pull all groups from GET /api/v1/admin/groups."""
+        payload = self._request_json("GET", "/api/v1/admin/groups?page=1&page_size=100")
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        raw_items = data.get("items") if isinstance(data, dict) else None
+        if raw_items is None and isinstance(data, list):
+            raw_items = data
+        return [dict(item) for item in (raw_items or []) if isinstance(item, dict)]
+
     def find_existing_account_id(self, *, email: str = "", account_id: str = "") -> str:
         em = str(email or "").strip().casefold()
         wid = str(account_id or "").strip().casefold()
